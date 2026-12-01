@@ -1395,7 +1395,7 @@ const PERMISSAO_DA_ACAO = {
 
   'toggle-nav:cad':['cadastros','ver'], 'toggle-module:cad':['cadastros','ver'],
   'go:cad-cliente':['cadastros','ver'], 'go:cad-fornecedor':['cadastros','ver'], 'go:cad-produto':['cadastros','ver'],
-  'cad-view':['cadastros','ver'], 'cad-open-form':['cadastros','criar'],
+  'cad-view':['cadastros','ver'], 'cad-open-form':['cadastros','criar'], 'cad-imp-template':['cadastros','ver'], 'cad-imp-escolher':['cadastros','criar'], 'cad-imp-aplicar':['cadastros','criar'], 'cad-imp-relatorio':['cadastros','ver'], 'cad-imp-fechar':['cadastros','ver'], 'cad-imp-fechar-fundo':['cadastros','ver'],
   'cad-edit':['cadastros','editar'], 'cad-view-edit':['cadastros','editar'], 'cad-delete':['cadastros','editar'], 'cad-bloq-inativar':['cadastros','editar'], 'cad-sync-abrir':['cadastros','ver'], 'cad-sync-aplicar':['cadastros','ver'],
   'cad-save':['cadastros','salvar'], 'cad-tipo-toggle':['cadastros','salvar'],
   'cadtpl-modo':['cadastros','ver'], 'cadtpl-abrir':['cadastros','ver'],
@@ -5259,6 +5259,248 @@ async function acaoCadBloqueio(cmd){
   }
   return false;
 }
+/* =========================== Importação de Clientes e Empresas por planilha Excel =========================== */
+const IMP_COLUNAS = ['ID', 'Código', 'Nome', 'Fantasia', 'Endereço', 'Número', 'Complemento', 'Bairro', 'CEP', 'Cidade', 'Estado', 'Observações do contato', 'Fone', 'Fax', 'Celular', 'E-mail', 'Web Site', 'Tipo pessoa', 'CNPJ / CPF', 'IE / RG', 'IE isento', 'Situação', 'Observações', 'Vendedor', 'E-mail para envio de notas fiscais', 'Tipos de Contatos'];
+const impTxt = v => v==null ? '' : String(v).replace(/\s+/g, ' ').trim();
+const impDig = v => String(v==null ? '' : v).replace(/\D/g, '');
+const impNorm = v => String(v||'').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function cpfValidoImp(c){
+  if(!/^\d{11}$/.test(c) || /^(\d)\1{10}$/.test(c)) return false;
+  const dv = n => { let s = 0; for(let i=0;i<n;i++) s += Number(c[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+  return dv(9) === Number(c[9]) && dv(10) === Number(c[10]);
+}
+// Documento utilizável para identificar a empresa (ignora "00.000.000/0000-00", "00000NAOTEM" e semelhantes)
+function impDocumento(raw){
+  const t = impTxt(raw), d = impDig(t);
+  if(!t) return { texto:'', chave:'', valido:true, placeholder:false };
+  if(!d || /^0+$/.test(d) || /nao\s*tem|n\/a|sem/i.test(impNorm(t)) || (d.length!==11 && d.length!==14)) return { texto:'', chave:'', valido:false, placeholder:true, original:t };
+  const valido = d.length===14 ? cnpjValido(d) : cpfValidoImp(d);
+  return { texto:t, chave:d, valido, placeholder:false };
+}
+function impTelefone(raw){
+  let d = impDig(raw); if(!d) return null;
+  if(d.startsWith('55') && d.length>=12) d = d.slice(2);
+  if(d.length>=10) return { ddd:d.slice(0, 2), telefone:d.slice(2) };
+  return { ddd:'', telefone:d };
+}
+function impMontarEntrada(L){
+  const nome = impTxt(L['Nome']), fantasia = impTxt(L['Fantasia']), tipoP = impNorm(L['Tipo pessoa']);
+  const doc = impDocumento(L['CNPJ / CPF']), estrangeiro = tipoP==='estrangeiro';
+  const tiposTxt = impTxt(L['Tipos de Contatos']), pt = parseTiposCadastro(tiposTxt);
+  const uf = impTxt(L['Estado']).toUpperCase();
+  const end = { ...novoEndereco(), tipo:'PRINCIPAL', cep:impTxt(L['CEP']), logradouro:impTxt(L['Endereço']), numero:impTxt(L['Número']), complemento:impTxt(L['Complemento']), bairro:impTxt(L['Bairro']),
+    uf: estrangeiro ? '' : uf, municipio:impTxt(L['Cidade']), pais: estrangeiro ? 'Exterior' : 'Brasil', empresaEstrangeira: estrangeiro, contatos:[] };
+  const email = impTxt(L['E-mail']), cel = impTelefone(L['Celular']), fone = impTelefone(L['Fone']), fax = impTelefone(L['Fax']), obsC = impTxt(L['Observações do contato']);
+  const nomeContato = fantasia || nome;
+  if(email || cel) end.contatos.push({ ...novoContato(), nome:nomeContato, cargo:'Celular', email, ddd:cel ? cel.ddd : '', telefone:cel ? cel.telefone : '' });
+  if(fone && !(cel && fone.ddd===cel.ddd && fone.telefone===cel.telefone)) end.contatos.push({ ...novoContato(), nome:nomeContato, cargo:'Fone', ddd:fone.ddd, telefone:fone.telefone });
+  if(fax && !(cel && fax.ddd===cel.ddd && fax.telefone===cel.telefone) && !(fone && fax.ddd===fone.ddd && fax.telefone===fone.telefone)) end.contatos.push({ ...novoContato(), nome:nomeContato, cargo:'Fax', ddd:fax.ddd, telefone:fax.telefone });
+  if(!end.contatos.length) end.contatos.push(novoContato());
+  const ieIsento = /^(s|sim|true|1)$/i.test(impTxt(L['IE isento']));
+  const emp = { ...novoClienteFornecedor(), id:uid(),
+    tipoCadastro: pt.chaves[0] || 'cliente', tiposCadastro: pt.chaves.length ? pt.chaves : ['cliente'],
+    status: impNorm(L['Situação'])==='inativo' ? 'INATIVO' : 'ATIVO',
+    tipoPessoa: (tipoP==='pessoa fisica' || (doc.chave.length===11)) ? 'FISICA' : 'JURIDICA',
+    nomeFantasia: fantasia || nome, razaoSocial: nome, cnpjCpf: doc.texto, inscricaoEstadual: ieIsento ? '' : impTxt(L['IE / RG']), ieIsento,
+    codigo: impTxt(L['Código']), idOrigem: impTxt(L['ID']), observacoes: impTxt(L['Observações']), obsContato: obsC, webSite: impTxt(L['Web Site']),
+    emailNfe: impTxt(L['E-mail para envio de notas fiscais']), vendedorOrigem: impTxt(L['Vendedor']), enderecos:[end], documentos:[] };
+  return { emp, doc, tiposInvalidos: pt.invalidos, tiposVazio: !tiposTxt, estrangeiro, email, uf, tipoPTxt: tipoP };
+}
+// Lê a planilha e separa: novas, atualizações (só o que falta no ERP), erros e avisos. Não grava nada.
+function impAnalisar(linhas){
+  const R = { novas:[], atualizacoes:[], erros:[], avisos:[], repetidas:[], total:linhas.length };
+  const existentes = (state.clientes||[]);
+  const porDoc = new Map(), porNome = new Map();
+  const indexar = e=>{ const d = impDig(e.cnpjCpf); if(d.length===11 || d.length===14) porDoc.set(d, e); [e.razaoSocial, e.nomeFantasia].forEach(n=>{ const k = impNorm(n); if(k && !porNome.has(k)) porNome.set(k, e); }); };
+  existentes.forEach(indexar);
+  const novasPorChave = new Map();   // empresas novas desta planilha (para não duplicar dentro dela)
+  linhas.forEach(({ n, L })=>{
+    const nomeLinha = impTxt(L['Nome']) || impTxt(L['Fantasia']);
+    if(!nomeLinha){ R.erros.push({ linha:n, nome:'', motivo:'Linha sem Nome nem Fantasia.' }); return; }
+    const tp = impNorm(L['Tipo pessoa']);
+    if(tp && !['pessoa fisica', 'pessoa juridica', 'estrangeiro'].includes(tp)){ R.erros.push({ linha:n, nome:nomeLinha, motivo:'Tipo pessoa não reconhecido: "' + impTxt(L['Tipo pessoa']) + '". Use Pessoa Física, Pessoa Jurídica ou Estrangeiro.' }); return; }
+    const m = impMontarEntrada(L);
+    if(m.tiposInvalidos.length){ R.erros.push({ linha:n, nome:nomeLinha, motivo:'Tipo de contato não reconhecido: ' + m.tiposInvalidos.join(', ') + '. Opções: ' + Object.values(TIPOS_CADASTRO).join(' / ') + '.' }); return; }
+    const av = []; 
+    if(m.tiposVazio) av.push('Tipos de Contatos vazio: cadastrado como Cliente.');
+    if(m.doc.placeholder) av.push('CNPJ/CPF "' + m.doc.original + '" não é um documento válido: ficou sem documento (a empresa foi identificada pelo nome).');
+    else if(m.doc.texto && !m.doc.valido) av.push('CNPJ/CPF ' + m.doc.texto + ' com dígitos verificadores inválidos (importado mesmo assim).');
+    if(m.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m.email)) av.push('E-mail com formato suspeito: ' + m.email);
+    if(m.uf && !m.estrangeiro && !/^[A-Z]{2}$/.test(m.uf)) av.push('Estado fora do padrão: ' + m.uf);
+    const nomeKeys = [impNorm(m.emp.razaoSocial), impNorm(m.emp.nomeFantasia)].filter(Boolean);
+    let alvo = m.doc.chave ? porDoc.get(m.doc.chave) : null;
+    if(!alvo){ const porN = nomeKeys.map(k=>porNome.get(k)).find(Boolean) || null; if(porN && (!m.doc.chave || !impDig(porN.cnpjCpf))) alvo = porN; }   // sem documento (de um dos lados): identifica pelo nome
+    if(alvo){
+      const novaDoSheet = novasPorChave.get(alvo.id);
+      const r = impMesclar(alvo, m.emp, false);
+      if(novaDoSheet){ Object.assign(alvo, r.simulado); delete alvo._mudou; }
+      if(novaDoSheet){ R.repetidas.push({ linha:n, nome:nomeLinha, motivo:'Repetida na planilha: juntada à empresa já lida (' + nomeEmpresaCad(alvo) + ').' }); }
+      else if(r.campos.length) R.atualizacoes.push({ linha:n, nome:nomeEmpresaCad(alvo), campos:r.campos, alvo, plano:m.emp });
+      else R.repetidas.push({ linha:n, nome:nomeEmpresaCad(alvo), motivo:'Já cadastrada no ERP, sem informação nova.' });
+      av.forEach(a=>R.avisos.push({ linha:n, nome:nomeLinha, motivo:a }));
+      return;
+    }
+    R.novas.push({ linha:n, nome:nomeEmpresaCad(m.emp), emp:m.emp });
+    novasPorChave.set(m.emp.id, true); indexar(m.emp);
+    av.forEach(a=>R.avisos.push({ linha:n, nome:nomeLinha, motivo:a }));
+  });
+  return R;
+}
+const IMP_ROTULOS = { razaoSocial:'Razão Social', nomeFantasia:'Nome Fantasia', cnpjCpf:'CNPJ/CPF', inscricaoEstadual:'Inscrição Estadual', codigo:'Código', idOrigem:'ID de origem', observacoes:'Observações', obsContato:'Observações do contato', webSite:'Web Site', emailNfe:'E-mail para NF', vendedorOrigem:'Vendedor' };
+// Completa "alvo" só com o que ele ainda não tem. Com `aplicar` falso apenas calcula o que mudaria.
+function impMesclar(alvo, de, juntaNaPlanilha){
+  const campos = [];
+  const simulado = JSON.parse(JSON.stringify(alvo));
+  Object.keys(IMP_ROTULOS).forEach(k=>{ if(!impTxt(simulado[k]) && impTxt(de[k])){ simulado[k] = de[k]; campos.push(IMP_ROTULOS[k]); } });
+  if(de.ieIsento && !simulado.ieIsento){ simulado.ieIsento = true; campos.push('IE isento'); }
+  const tiposAtuais = tiposDaEmpresa(simulado), novosTipos = (de.tiposCadastro||[]).filter(t=>!tiposAtuais.includes(t));
+  if(novosTipos.length){ simulado.tiposCadastro = [...tiposAtuais, ...novosTipos]; simulado.tipoCadastro = simulado.tipoCadastro || simulado.tiposCadastro[0]; campos.push('Tipo de cadastro: ' + novosTipos.map(t=>TIPOS_CADASTRO[t]).join(', ')); }
+  // endereços: o do arquivo entra se ainda não existir um igual (mesmo logradouro e número, ou mesmo CEP e número)
+  const eNovo = (de.enderecos||[])[0];
+  if(eNovo && (eNovo.logradouro || eNovo.cep || eNovo.municipio)){
+    const igual = e=>{ const lg = impNorm(e.logradouro) === impNorm(eNovo.logradouro) && impNorm(e.numero) === impNorm(eNovo.numero); const cp = impDig(e.cep) && impDig(e.cep) === impDig(eNovo.cep) && impNorm(e.numero) === impNorm(eNovo.numero); return lg || cp; };
+    const vazio = e=>!(impTxt(e.logradouro) || impTxt(e.cep) || impTxt(e.municipio));
+    simulado.enderecos = simulado.enderecos || [];
+    const existente = simulado.enderecos.find(igual);
+    if(existente){
+      ['cep', 'complemento', 'bairro', 'municipio'].forEach(k=>{ if(!impTxt(existente[k]) && impTxt(eNovo[k])){ existente[k] = eNovo[k]; campos.push('Endereço: ' + k); } });
+      // contatos que ainda não existem no endereço
+      eNovo.contatos.filter(c=>c.email || c.telefone).forEach(c=>{
+        const jaTem = (existente.contatos||[]).some(x=>(c.email && impNorm(x.email)===impNorm(c.email)) || (c.telefone && impDig(x.telefone)===impDig(c.telefone) && impDig(x.ddd)===impDig(c.ddd)));
+        if(!jaTem){ existente.contatos = [...(existente.contatos||[]).filter(x=>x.nome||x.email||x.telefone), { ...c, id:uid() }]; campos.push('Contato: ' + (c.email || ('(' + c.ddd + ') ' + c.telefone))); }
+      });
+    }else if(simulado.enderecos.length===1 && vazio(simulado.enderecos[0])){
+      const id0 = simulado.enderecos[0].id; simulado.enderecos[0] = { ...eNovo, id:id0, tipo:'PRINCIPAL' }; campos.push('Endereço');
+    }else{
+      simulado.enderecos.push({ ...eNovo, id:uid(), tipo: simulado.enderecos.some(e=>e.tipo==='PRINCIPAL' && !vazio(e)) ? 'ENTREGA' : 'PRINCIPAL' }); campos.push('Endereço adicional');
+    }
+  }
+  if(campos.length) simulado._mudou = true;
+  return { campos, simulado };
+}
+function impSelecionarArquivo(){ const el = document.getElementById('cad-imp-file'); if(el){ el.value = ''; el.click(); } }
+async function impLerArquivo(file){
+  if(!file) return;
+  state.cadImport = { fase:'lendo', arquivo:file.name }; renderApp();
+  try{
+    const XLSX = await carregarXLSX();
+    const wb = XLSX.read(await file.arrayBuffer(), { type:'array' });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const matriz = XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:false });
+    const cab = (matriz[0]||[]).map(impTxt);
+    const faltam = ['Nome'].filter(c=>!cab.includes(c));
+    if(faltam.length){ state.cadImport = { fase:'erroArquivo', arquivo:file.name, msg:'A planilha precisa ter a coluna "Nome" na primeira linha. Baixe o Template Excel e use as colunas dele.' }; renderApp(); return; }
+    const conhecidas = cab.filter(c=>c && !IMP_COLUNAS.includes(c));
+    const linhas = [];
+    for(let i=1; i<matriz.length; i++){
+      const L = {}; cab.forEach((c, j)=>{ if(c) L[c] = matriz[i][j]; });
+      if(Object.values(L).every(v=>!impTxt(v))) continue;
+      linhas.push({ n:i+1, L });
+    }
+    const R = impAnalisar(linhas);
+    state.cadImport = { fase:'previa', arquivo:file.name, R, ignoradas:conhecidas };
+  }catch(e){ console.error(e); state.cadImport = { fase:'erroArquivo', arquivo:file.name, msg:'Não foi possível ler o arquivo: ' + (e.message||e) }; }
+  renderApp();
+}
+async function impAplicar(){
+  const c = state.cadImport; if(!c || c.fase!=='previa') return;
+  c.fase = 'gravando'; renderApp();
+  const R = c.R, antes = JSON.stringify(state.clientes||[]);
+  try{
+    // recalcula as atualizações sobre o cadastro de agora (outra pessoa pode ter mexido) e grava de uma só vez
+    R.atualizacoes.forEach(a=>{
+      const atual = state.clientes.find(x=>x.id===a.alvo.id); if(!atual) return;
+      const { simulado } = impMesclar(atual, a.plano, false); delete simulado._mudou;
+      Object.keys(simulado).forEach(k=>{ atual[k] = simulado[k]; });
+    });
+    R.novas.forEach(n=>{ state.clientes.push(n.emp); });
+    const ok = (R.novas.length || R.atualizacoes.length) ? await persistCadastro('cliente') : true;
+    if(!ok){ state.clientes = JSON.parse(antes); c.fase = 'falhou'; renderApp(); return; }
+    c.fase = 'resultado'; toast('Importação concluída.', 'ok');
+  }catch(e){ console.error(e); state.clientes = JSON.parse(antes); c.fase = 'falhou'; }
+  renderApp();
+}
+async function impBaixarTemplate(){
+  try{
+    const XLSX = await carregarXLSX();
+    const exemplo = [894709950, '', 'Empresa Exemplo Ltda', 'Exemplo', 'Rua das Flores', '123', 'Sala 4', 'Centro', '01001-000', 'São Paulo', 'SP', '', '(11) 3333-4444', '', '(11) 98888-7777', 'contato@exemplo.com.br', 'www.exemplo.com.br', 'Pessoa Jurídica', '11.222.333/0001-81', '123456789', 'N', 'Ativo', 'Observação livre', 'Nome do vendedor', 'nfe@exemplo.com.br', 'Cliente'];
+    const ws = XLSX.utils.aoa_to_sheet([IMP_COLUNAS, exemplo]);
+    ws['!cols'] = IMP_COLUNAS.map(c=>({ wch: Math.max(14, c.length + 2) }));
+    const instr = [['Como preencher'], [''],
+      ['• Uma linha por empresa ou pessoa. Apague a linha de exemplo antes de importar.'],
+      ['• Obrigatório: Nome (ou Fantasia). As demais colunas são opcionais; as colunas devem manter estes nomes na primeira linha.'],
+      ['• Tipo pessoa: Pessoa Física, Pessoa Jurídica ou Estrangeiro.'],
+      ['• CNPJ / CPF: com ou sem pontuação. Empresas já cadastradas (mesmo CNPJ/CPF, ou mesmo nome quando não há documento) não são duplicadas: só recebem o que faltar no cadastro.'],
+      ['• IE isento: S ou N. Situação: Ativo ou Inativo.'],
+      ['• Tipos de Contatos: ' + Object.values(TIPOS_CADASTRO).join(', ') + ', Outro. Para mais de um tipo, separe por "/" (ex.: Cliente / Fornecedor).'],
+      ['• Celular, Fone e Fax: com DDD, ex.: (11) 98888-7777. Viram contatos do endereço principal.'],
+      ['• Ao final da importação o sistema mostra um relatório com linhas que não puderam ser importadas e os avisos.']];
+    const w2 = XLSX.utils.aoa_to_sheet(instr); w2['!cols'] = [{ wch:120 }];
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Contatos'); XLSX.utils.book_append_sheet(wb, w2, 'Instruções');
+    const bin = XLSX.write(wb, { bookType:'xlsx', type:'array' });
+    await saveArtifactFile('comexta-template-importacao-empresas.xlsx', new Blob([bin], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  }catch(e){ console.error(e); toast('Não foi possível gerar o template: ' + (e.message||e)); }
+}
+async function impBaixarRelatorio(){
+  const c = state.cadImport; if(!c || !c.R) return;
+  try{
+    const XLSX = await carregarXLSX(), R = c.R, wb = XLSX.utils.book_new();
+    const add = (nome, cab, linhas)=>{ const ws = XLSX.utils.aoa_to_sheet([cab, ...linhas]); ws['!cols'] = cab.map((x, i)=>({ wch: i===cab.length-1 ? 90 : 26 })); XLSX.utils.book_append_sheet(wb, ws, nome); };
+    add('Resumo', ['Item', 'Quantidade'], [['Linhas lidas', R.total], ['Empresas novas', R.novas.length], ['Empresas atualizadas', R.atualizacoes.length], ['Já cadastradas / repetidas (sem mudança)', R.repetidas.length], ['Não importadas (erro)', R.erros.length], ['Avisos', R.avisos.length]]);
+    add('Erros (não importadas)', ['Linha', 'Empresa', 'Motivo'], R.erros.map(e=>[e.linha, e.nome, e.motivo]));
+    add('Avisos', ['Linha', 'Empresa', 'Aviso'], R.avisos.map(e=>[e.linha, e.nome, e.motivo]));
+    add('Atualizadas', ['Linha', 'Empresa', 'Informações acrescentadas'], R.atualizacoes.map(e=>[e.linha, e.nome, e.campos.join('; ')]));
+    add('Sem mudança', ['Linha', 'Empresa', 'Motivo'], R.repetidas.map(e=>[e.linha, e.nome, e.motivo]));
+    add('Novas', ['Linha', 'Empresa', 'Tipos'], R.novas.map(e=>[e.linha, e.nome, textoTiposCadastro(e.emp)]));
+    const bin = XLSX.write(wb, { bookType:'xlsx', type:'array' });
+    await saveArtifactFile('comexta-relatorio-importacao-' + new Date().toISOString().slice(0, 10) + '.xlsx', new Blob([bin], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  }catch(e){ console.error(e); toast('Não foi possível gerar o relatório.'); }
+}
+function cadImportBotoesHtml(tipo){
+  if(tipo!=='cliente') return '';
+  let criar = false; try{ criar = pode('cadastros', 'criar'); }catch(e){}
+  return `${criar ? `<button class="btn btn-ghost" data-action="cad-imp-escolher" title="Importa empresas e pessoas de uma planilha Excel">${ICONS.upload || ''} Importar Cadastro de Empresas</button>` : ''}<button class="btn btn-ghost" data-action="cad-imp-template" title="Baixa a planilha modelo para importações">${ICONS.download} Template Excel</button><input type="file" id="cad-imp-file" accept=".xlsx,.xls,.csv" style="display:none;">`;
+}
+function cadImportHtml(){
+  const c = state.cadImport; if(!c) return '';
+  const tab = (cab, linhas, max)=>`<div class="trk-lista" style="max-height:240px; overflow:auto;">${linhas.slice(0, max||200).map(l=>`<div class="trk-linha-info"><b>${esc(l[0])}</b><span>${l.slice(1).map(esc).join(' · ')}</span></div>`).join('')}${linhas.length>(max||200) ? `<div class="membro-sub">… e mais ${linhas.length-(max||200)}. O relatório em Excel traz todas.</div>` : ''}</div>`;
+  let corpo = '', botoes = '<button class="btn btn-ghost" data-action="cad-imp-fechar">Fechar</button>';
+  const R = c.R;
+  const resumo = R ? `<div class="trk-lista" style="margin-bottom:10px;">
+      <div class="trk-linha-info"><b>${R.total}</b><span>linhas lidas</span></div>
+      <div class="trk-linha-info"><b>${R.novas.length}</b><span>empresas/pessoas novas</span></div>
+      <div class="trk-linha-info"><b>${R.atualizacoes.length}</b><span>já cadastradas, receberão só o que falta</span></div>
+      <div class="trk-linha-info"><b>${R.repetidas.length}</b><span>já cadastradas ou repetidas, sem informação nova (não serão duplicadas)</span></div>
+      <div class="trk-linha-info"><b style="color:#B23A32;">${R.erros.length}</b><span>com erro — <b>não serão importadas</b></span></div>
+      <div class="trk-linha-info"><b style="color:#C07A25;">${R.avisos.length}</b><span>avisos (importadas mesmo assim)</span></div></div>` : '';
+  if(c.fase==='lendo'){ corpo = '<p>Lendo a planilha…</p>'; botoes = ''; }
+  else if(c.fase==='gravando'){ corpo = '<p>Importando…</p>'; botoes = ''; }
+  else if(c.fase==='erroArquivo'){ corpo = `<p style="color:#B23A32;">${esc(c.msg)}</p>`; }
+  else if(c.fase==='falhou'){ corpo = '<p style="color:#B23A32;">Não foi possível salvar no servidor. Nada foi alterado. Tente novamente.</p>'; }
+  else{
+    const erros = R.erros.length ? `<div class="trk-sub">Erros que impedem a importação (${R.erros.length})</div>${tab(0, R.erros.map(e=>['Linha ' + e.linha + (e.nome ? ' — ' + e.nome : ''), e.motivo]))}` : '';
+    const avisos = R.avisos.length ? `<div class="trk-sub">Avisos (${R.avisos.length})</div>${tab(0, R.avisos.map(e=>['Linha ' + e.linha + ' — ' + e.nome, e.motivo]))}` : '';
+    const atual = R.atualizacoes.length ? `<div class="trk-sub">Empresas já cadastradas que receberão informações (${R.atualizacoes.length})</div>${tab(0, R.atualizacoes.map(e=>[e.nome, e.campos.join('; ')]), 50)}` : '';
+    corpo = `${c.fase==='resultado' ? '<p style="margin:0 0 10px;"><b>Importação concluída.</b> Relatório:</p>' : '<p style="margin:0 0 10px; color:var(--ink-soft);">Confira o que será feito. Nada foi gravado ainda.</p>'}${resumo}${erros}${avisos}${atual}
+      ${c.ignoradas && c.ignoradas.length ? `<p class="membro-sub" style="margin-top:8px;">Colunas fora do modelo (ignoradas): ${c.ignoradas.map(esc).join(', ')}</p>` : ''}`;
+    botoes = c.fase==='resultado'
+      ? '<button class="btn btn-ghost" data-action="cad-imp-relatorio">Baixar relatório (Excel)</button><button class="btn btn-primary" data-action="cad-imp-fechar">Fechar</button>'
+      : `<button class="btn btn-ghost" data-action="cad-imp-fechar">Cancelar</button><button class="btn btn-ghost" data-action="cad-imp-relatorio">Baixar relatório (Excel)</button><button class="btn btn-primary" data-action="cad-imp-aplicar" ${(R.novas.length||R.atualizacoes.length) ? '' : 'disabled'}>Importar ${R.novas.length + R.atualizacoes.length} cadastro${R.novas.length + R.atualizacoes.length===1 ? '' : 's'}</button>`;
+  }
+  return `<div class="proc-modal-fundo" data-action="${(c.fase==='lendo'||c.fase==='gravando') ? 'proc-modal-nada' : 'cad-imp-fechar-fundo'}"><div class="proc-modal rel-escolha" data-action="proc-modal-nada" role="dialog" aria-modal="true" style="width:min(820px,100%);">
+    <div class="proc-modal-topo"><div class="proc-modal-titulo">Importar Cadastro de Empresas${c.arquivo ? ' — ' + esc(c.arquivo) : ''}</div></div>${corpo}
+    <div class="btn-row" style="justify-content:flex-end; gap:8px; flex-wrap:wrap; margin-top:16px;">${botoes}</div></div></div>`;
+}
+function acaoCadImport(cmd){
+  if(cmd==='cad-imp-template'){ impBaixarTemplate(); return true; }
+  if(cmd==='cad-imp-escolher'){ impSelecionarArquivo(); return true; }
+  if(cmd==='cad-imp-fechar'){ state.cadImport = null; renderApp(); return true; }
+  if(cmd==='cad-imp-fechar-fundo'){ if(state.cadImport && state.cadImport.fase!=='previa'){ state.cadImport = null; renderApp(); } return true; }
+  if(cmd==='cad-imp-aplicar'){ impAplicar(); return true; }
+  if(cmd==='cad-imp-relatorio'){ impBaixarRelatorio(); return true; }
+  return false;
+}
+
 /* --- janela "Atualizar documentos com o cadastro" (administrador) --- */
 const cadSyncBotaoHtml = () => (usuarioAtual && usuarioAtual.papel==='admin') ? `<button class="btn btn-ghost" data-action="cad-sync-abrir" title="Atualiza processos, produção, financeiro, vendas e tracking com os dados mais recentes dos cadastros">${ICONS.refresh || ICONS.check} Atualizar documentos com o cadastro</button>` : '';
 function cadSyncHtml(){
@@ -6564,7 +6806,7 @@ function barraCadastroTpl(tipo, total, filtrados){
   const algum = filtros.some(f=>filtroCadAtivo(tipo, f));
   const aberto = state.cadTemplateAberto===tipo;
   return `<div class="proc-barra">
-    <div class="btn-row">${!state.cadFormOpen ? `${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${CAD_CONFIG[tipo].singular}</button>` : ''}</div>
+    <div class="btn-row">${!state.cadFormOpen ? `${cadImportBotoesHtml(tipo)}${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${CAD_CONFIG[tipo].singular}</button>` : ''}</div>
     <div class="btn-row proc-barra-dir">
       <div class="modo-toggle" role="group" aria-label="Formato de visualização">
         <button class="${prefs.modo==='lista'?'active':''}" data-action="cadtpl-modo:${tipo}:lista">Lista</button>
@@ -8634,7 +8876,7 @@ function renderAppBase(){
   </div>` : '';
   const classesLayout = `layout ${state.sideCollapsed ? 'side-collapsed' : ''} ${state.sideMobile ? 'side-open' : ''}`;
   app.innerHTML = `<div class="${classesLayout}">${sideNavHtml()}<div class="side-backdrop" data-action="toggle-sidebar"></div>
-    <div class="content">${topbarHtml()}<div class="shell"><div class="main ${wide}">${crumbs}${viewFor(state.route)}</div></div></div></div>` + lightbox + lightbox3d + relEscolhaHtml() + confirmarSaidaCotacaoHtml() + estoquePerguntaHtml() + vinculoHtml() + cadBloqueioHtml() + cadSyncHtml();
+    <div class="content">${topbarHtml()}<div class="shell"><div class="main ${wide}">${crumbs}${viewFor(state.route)}</div></div></div></div>` + lightbox + lightbox3d + relEscolhaHtml() + confirmarSaidaCotacaoHtml() + estoquePerguntaHtml() + vinculoHtml() + cadBloqueioHtml() + cadSyncHtml() + cadImportHtml();
   if(state.route==='dados') patchComputedDados();
   if(state.route==='dadosFormal') patchComputedDadosFormal();
   if(state.route==='simCarga') patchComputedSimCarga();
@@ -9753,6 +9995,8 @@ function renderCotacoesTodas(){
     <button class="btn btn-primary btn-sm" data-action="go:dadosFormal">${ICONS.plus} Nova Formal</button>`);
 
   const temCusto = prefs.lista.includes('custoA') || prefs.lista.includes('custoB');
+  const totalCot = itensCotacoes().length, filtrosOn = algumFiltroTplAtivo('cot', ignorarFiltros);
+  const contador = `<div class="hint" style="margin:0 0 8px; color:var(--ink-soft); font-size:13px;"><b>${list.length}</b> de ${totalCot} cotações${filtrosOn ? ' · <b>há filtros ativos</b> (as demais estão ocultas pelo filtro)' : ''}</div>`;
   const corpo = state.cotacoesViewMode==='cards' ? renderCotacoesKanban() : (list.length ? listaModernaHtml(list.map(({tipo, cot})=>({
       acao:`${tipo==='Simplificada' ? 'abrir-cotacao' : 'abrir-cotacao-formal'}:${cot.id}`, idHtml:`<span class="lm-ref">${esc(cot.id)}</span>`,
       campos:colunas.map(c=>({ label:c.label, html:valorCampoCotacao(c, tipo, cot), num:!!c.num })), acoes:acoesCotacaoHtml(tipo, cot, false) })),
@@ -9771,6 +10015,7 @@ function renderCotacoesTodas(){
   ${viewToggle}
   ${state.cotTemplateAberto ? renderCotTemplate() : ''}
   ${filterBar}
+  ${contador}
   ${corpo}
   </div>
   `;
@@ -10971,7 +11216,7 @@ const CAD_CONFIG = {
 };
 const STATUS_LABELS = {ATIVO:'Ativo', INATIVO:'Inativo'};
 const TIPOS_CADASTRO = { cliente:'Cliente', fabricante:'Fabricante', fornecedor:'Fornecedor', despachante:'Despachante Aduaneiro',
-  agente_carga:'Agente de Carga', armador:'Armador', transportadora:'Transportadora', funcionario:'Funcionário', terminal_portuario:'Terminal Portuário' };
+  agente_carga:'Agente de Carga', armador:'Armador', transportadora:'Transportadora', funcionario:'Funcionário', terminal_portuario:'Terminal Portuário', outro:'Outro' };
 // Empresas cadastradas de determinados tipos (ex.: empresasDoTipo('cliente'))
 // Uma empresa pode ter mais de um tipo (ex.: Cliente / Fornecedor / Funcionário). "tipoCadastro" guarda o primeiro e "tiposCadastro" todos.
 function tiposDaEmpresa(e){ const l = (e && Array.isArray(e.tiposCadastro)) ? e.tiposCadastro.filter(k=>TIPOS_CADASTRO[k]) : []; return l.length ? l : [(e && e.tipoCadastro) || 'cliente']; }
@@ -11100,7 +11345,7 @@ function renderCadastroSimples(tipo){
   <div class="page-title">Cadastro — ${cfg.titulo}</div>
   <div class="page-sub">Base usada para preencher rapidamente fornecedores e produtos na aba Dados.</div>
   <hr class="hairline">
-  ${!state.cadFormOpen ? `<div class="btn-row" style="margin-bottom:18px;">${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${cfg.singular}</button></div>` : ''}
+  ${!state.cadFormOpen ? `<div class="btn-row" style="margin-bottom:18px;">${cadImportBotoesHtml(tipo)}${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${cfg.singular}</button></div>` : ''}
   ${formHtml}
   ${itemsHtml}
   `;
@@ -11153,6 +11398,8 @@ function renderCadViewPessoa(tipo, item){
       ['Nome Fantasia', esc(item.nomeFantasia)], ['Razão Social', esc(item.razaoSocial)], ['CNPJ/CPF', esc(item.cnpjCpf)],
       ['Tipo de Pessoa', TIPO_PESSOA_LABELS[item.tipoPessoa]], ['Regime Tributário', REGIME_LABELS[item.regimeTributario]],
       ['Inscrição Estadual', esc(item.inscricaoEstadual)], ['Inscrição Municipal', esc(item.inscricaoMunicipal)],
+      ['Código', esc(item.codigo)], ['Web Site', esc(item.webSite)], ['E-mail para NF', esc(item.emailNfe)], ['Vendedor', esc(item.vendedorOrigem)],
+      ['ID de origem', esc(item.idOrigem)], ['Observações do contato', esc(item.obsContato)], ['Observações', esc(item.observacoes)],
     ])}</div>
 
     <div class="view-section-title">Endereços</div>
@@ -11323,6 +11570,19 @@ function renderCadGeralTab(d){
     <div class="field-row grid-2">
       <div class="field"><label>Inscrição Estadual</label><input data-bind="inscricaoEstadual" value="${esc(d.inscricaoEstadual)}" placeholder="Inscrição Estadual"></div>
       <div class="field"><label>Inscrição Municipal</label><input data-bind="inscricaoMunicipal" value="${esc(d.inscricaoMunicipal)}" placeholder="Inscrição Municipal"></div>
+    </div>
+    <div class="field-row grid-3" style="margin-top:16px;">
+      <div class="field"><label>Código</label><input data-bind="codigo" value="${esc(d.codigo||'')}" placeholder="Código"></div>
+      <div class="field"><label>Web Site</label><input data-bind="webSite" value="${esc(d.webSite||'')}" placeholder="www..."></div>
+      <div class="field"><label>E-mail para envio de notas fiscais</label><input data-bind="emailNfe" value="${esc(d.emailNfe||'')}" placeholder="nfe@empresa.com.br"></div>
+    </div>
+    <div class="field-row grid-3" style="margin-top:16px;">
+      <div class="field"><label>Vendedor</label><input data-bind="vendedorOrigem" value="${esc(d.vendedorOrigem||'')}" placeholder="Vendedor"></div>
+      <div class="field"><label>ID de origem</label><input data-bind="idOrigem" value="${esc(d.idOrigem||'')}" placeholder="ID"></div>
+      <div class="field"><label>Observações do contato</label><input data-bind="obsContato" value="${esc(d.obsContato||'')}" placeholder="Observações do contato"></div>
+    </div>
+    <div class="field-row" style="margin-top:16px;">
+      <div class="field"><label>Observações</label><textarea data-bind="observacoes" rows="3" placeholder="Observações">${esc(d.observacoes||'')}</textarea></div>
     </div>`;
 }
 
@@ -13060,6 +13320,7 @@ function onAppClick(e){
   if(cmd.startsWith('venda-')){ acaoVenda(cmd, a1, a2, action); return; }
   if(cmd.startsWith('cad-bloq-')){ acaoCadBloqueio(cmd); return; }
   if(cmd.startsWith('cad-sync-')){ acaoCadSync(cmd, a1); return; }
+  if(cmd.startsWith('cad-imp-')){ acaoCadImport(cmd); return; }
   if(cmd.startsWith('est-perg-')){ acaoEstoquePergunta(cmd); return; }
   if(cmd.startsWith('est-') && acaoEstoque(cmd, a1, a2)) return;
   if(cmd.startsWith('trk-') && acaoTracking(cmd, a1)) return;
@@ -13312,6 +13573,7 @@ function onAppChange(e){
   if(el.id==='icms-input' || el.id==='icms-input-formal') return; // handled by input
   if(el.id==='doc-file-input'){ handleFilesSelected(el.files); return; }
   if(el.id==='anexo-file-input'){ handleAnexoFilesSelected(el.files); return; }
+  if(el.id==='cad-imp-file'){ impLerArquivo(el.files && el.files[0]); return; }
   if(el.id==='anexo-file-input-formal'){ handleAnexoFilesSelectedFormal(el.files); return; }
   if(el.id==='foto-file-input'){ handleFotosSelected(el.files); return; }
   const bind = el.getAttribute('data-bind');
@@ -13483,7 +13745,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.54 · anexos e produtos sem limite, gravação segura · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.55 · importação de empresas por Excel, anexos sem limite · build 15/10/2026</span></div>
   `;
 }
 
@@ -13620,7 +13882,7 @@ const soma_ = (lista, k) => lista.reduce((a, r)=>a + (Number(r[k])||0), 0);
 function dashKpis(id, rf){
   const soma = f => rf.filter(f).reduce((a,r)=>a+r.v, 0), n = f => rf.filter(f).length;
   if(id==='cot') return [
-    { rot:'Cotações no período', val:String(rf.length) },
+    { rot:'Cotações no período (por data de criação)', val:String(rf.length) },
     { rot:'Aprovadas', val:String(n(r=>r.cat==='aceito')), cor:'#2F6B4F' },
     { rot:'Negadas', val:String(n(r=>r.cat==='negado')), cor:'#B23A32' },
     { rot:'Em aberto (andamento + enviadas)', val:String(n(r=>r.cat==='em_andamento'||r.cat==='enviado_cliente')) } ];
