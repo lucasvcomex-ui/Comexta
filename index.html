@@ -1096,6 +1096,35 @@ async function storeGet(key){ return (await storeGetMany([key]))[key]; }
 
 // Mescla de listas de itens com "id": parte do que está no servidor agora e aplica o que este
 // usuário mudou em relação à base (itens novos, alterados e excluídos).
+// Mescla de 3 vias (base = como estava quando a pessoa abriu; local = o que ela alterou; remoto = o que está salvo agora).
+// Só aplica o que a pessoa realmente mudou; o que os outros lançaram é preservado (ex.: linhas de custo).
+const _eq = (a,b) => JSON.stringify(a)===JSON.stringify(b);
+const _comIds = a => Array.isArray(a) && a.length>0 && a.every(x=>x && typeof x==='object' && !Array.isArray(x) && x.id!=null);
+function mesclarListaPorId(b, l, r){
+  const mp = a => new Map((a||[]).map(x=>[String(x.id), x]));
+  const B = mp(b), L = mp(l), R = mp(r), out = [];
+  for(const x of r){
+    const id = String(x.id);
+    if(B.has(id) && !L.has(id)) continue;   // apagado por quem salvou agora: vale a última ação
+    out.push(L.has(id) && B.has(id) ? merge3(B.get(id), L.get(id), x) : x);
+  }
+  for(const x of l){ const id = String(x.id); if(!R.has(id) && !B.has(id)) out.push(x); }   // novos deste usuário
+  return out;
+}
+function merge3(b, l, r){
+  if(_eq(l, b)) return r;
+  if(_eq(r, b) || _eq(l, r)) return l;
+  if(Array.isArray(l) && Array.isArray(r) && Array.isArray(b||[]) && (_comIds(l) || l.length===0) && (_comIds(r) || r.length===0) && (b==null || _comIds(b) || b.length===0)) return mesclarListaPorId(b||[], l, r);
+  if(l && r && typeof l==='object' && typeof r==='object' && !Array.isArray(l) && !Array.isArray(r)){
+    const bb = (b && typeof b==='object' && !Array.isArray(b)) ? b : {}, out = {};
+    for(const k of new Set([...Object.keys(r), ...Object.keys(l)])){
+      const v = merge3(bb[k], l[k], r[k]);
+      if(v!==undefined) out[k] = v;
+    }
+    return out;
+  }
+  return l;   // mesmo campo alterado pelos dois: vale a alteração desta pessoa
+}
 function mesclarListas(key, base, local, remoto){
   const temIds = a => Array.isArray(a) && a.every(x=>x && x.id!=null);
   if(!temIds(local) || !temIds(remoto) || (base!=null && !temIds(base))) return { valor: local, renumerados: [] };
@@ -1110,7 +1139,7 @@ function mesclarListas(key, base, local, remoto){
     return !(B.has(id) && !L.has(id)); // excluído por este usuário
   }).map(x=>{
     const id = String(x.id), meu = L.get(id), b = B.get(id);
-    return (meu && b && !igual(meu, b)) ? meu : x; // alterado por este usuário
+    return (meu && b && !igual(meu, b)) ? (igual(x, b) ? meu : merge3(b, meu, x)) : x; // alterado por este usuário (mescla campo a campo)
   });
   for(const item of local){
     const id = String(item.id);
@@ -1139,18 +1168,77 @@ function aplicarNoEstado(key, valor){
   if(key==='cotacoesFormal:index') recalcularResumosFormaisSalvos();
 }
 
+
+/* ---- Anexos das cotações: ficam em tabela própria (em partes), sem limite de tamanho; a cotação guarda só a referência ---- */
+const TAM_PARTE_ANEXO = 1500000, cacheAnexos = new Map();
+async function enviarAnexo(a){
+  if(!a || !a.dataUri || !String(a.dataUri).startsWith('data:')) return true;
+  const uri = a.dataUri, n = Math.ceil(uri.length / TAM_PARTE_ANEXO);
+  for(let i=0; i<n; i++){
+    const { error } = await sb.from('anexos_partes').upsert({ anexo_id:a.id, parte:i, conteudo:uri.slice(i*TAM_PARTE_ANEXO, (i+1)*TAM_PARTE_ANEXO) }, { onConflict:'empresa_id,anexo_id,parte' });
+    if(error) throw error;
+  }
+  const { count, error: e2 } = await sb.from('anexos_partes').select('parte', { count:'exact', head:true }).eq('anexo_id', a.id);
+  if(e2 || count!==n) throw new Error('Anexo ' + a.nome + ' não foi gravado por inteiro.');
+  cacheAnexos.set(a.id, uri); a.remoto = true; a.partes = n; delete a.dataUri;
+  return true;
+}
+async function anexoUri(a){
+  if(!a) return '';
+  if(a.dataUri) return a.dataUri;
+  if(cacheAnexos.has(a.id)) return cacheAnexos.get(a.id);
+  const { data, error } = await sb.from('anexos_partes').select('parte, conteudo').eq('anexo_id', a.id).order('parte');
+  if(error || !data || !data.length) throw (error || new Error('Anexo não encontrado'));
+  const uri = data.map(x=>x.conteudo).join(''); cacheAnexos.set(a.id, uri); return uri;
+}
+async function externalizarAnexosDaLista(key){
+  if(key!=='cotacoes:index' && key!=='cotacoesFormal:index') return 0;
+  let n = 0;
+  for(const item of (state[ESTADO_DA_CHAVE[key]]||[])) for(const a of ((item.dados||{}).anexos||[])) if(a.dataUri){ await enviarAnexo(a); n++; }
+  return n;
+}
+async function hidratarAnexos(){
+  const els = document.querySelectorAll('[data-anx]:not([data-anx-ok])');
+  for(const el of els){
+    el.setAttribute('data-anx-ok', '1');
+    try{ const uri = await anexoUri({ id: el.getAttribute('data-anx') }); if(el.tagName==='IMG') el.src = uri; }catch(e){ console.error('anexo', e); }
+  }
+}
+// Anexos antigos (dentro da lista) são movidos uma vez para a tabela própria; a lista fica leve.
+function migrarAnexosAntigos(){
+  setTimeout(async ()=>{
+    try{
+      for(const k of ['cotacoes:index', 'cotacoesFormal:index']){
+        if(!podeVerChave(k) || !(pode('cotacoes','criar') || pode('cotacoes','editar'))) continue;
+        const tem = (state[ESTADO_DA_CHAVE[k]]||[]).some(it=>((it.dados||{}).anexos||[]).some(a=>a.dataUri));
+        if(tem){ const ok = await gravarNoServidor(k); if(ok) toast('Anexos das cotações movidos para o armazenamento de arquivos.', 'ok'); }
+      }
+    }catch(e){ console.error('migração de anexos', e); }
+  }, 4000);
+}
+
 function gravarNoServidor(key){
   gravacoesPendentes++;
   const tarefa = (filasGravacao[key] || Promise.resolve()).then(async ()=>{
     try{
+      await externalizarAnexosDaLista(key);   // anexos grandes vão para a tabela própria antes de gravar a lista
       // Usa o valor mais recente do estado no momento em que chega a vez desta gravação.
       let valor = JSON.parse(JSON.stringify(state[ESTADO_DA_CHAVE[key]] ?? null));
       let mesclou = false;
+      const bAnt = bases[key];
+      if(Array.isArray(bAnt) && Array.isArray(valor) && bAnt.length>=5 && _comIds(bAnt)){
+        const ids = new Set(valor.map(x=>x && String(x.id))), sumiram = bAnt.filter(x=>!ids.has(String(x.id))).length;
+        if(sumiram>=5 && sumiram>bAnt.length/2){
+          console.error('gravação bloqueada: a lista perderia', sumiram, 'de', bAnt.length, 'itens', key);
+          toast('Gravação bloqueada: esta alteração apagaria ' + sumiram + ' registros de uma vez. Recarregue a página.');
+          return false;
+        }
+      }
       for(let tentativa=0; tentativa<5; tentativa++){
         const { data: nova, error } = await sb.rpc('salvar_dado', { p_chave:key, p_valor:valor, p_versao:versoes[key]||0 });
         if(erroDeSessao(error)){ sessaoExpirada(); return false; }
         if(error){
-          console.error('storage set failed', key, error);
+          console.error('storage set failed', key, error, 'tamanho(MB)=', (JSON.stringify(valor).length/1048576).toFixed(2));
           toast(/sem_permissao/.test(error.message) ? 'Você não tem permissão para salvar nesta área.'
             : /too large|payload|413/i.test(error.message||'') ? 'Os dados ficaram grandes demais para salvar. Remova anexos ou fotos muito pesados.'
             : 'Não foi possível salvar no servidor. Tente novamente.');
@@ -1186,9 +1274,30 @@ function gravarNoServidor(key){
       return false;
     }finally{ gravacoesPendentes--; }
   });
-  filasGravacao[key] = tarefa;
-  return tarefa;
+  const final = tarefa.then(ok=>{
+    if(ok){ sujas.delete(key); try{ localStorage.removeItem(chaveLocal('naosalvo:' + key)); }catch(e){} }
+    else{
+      sujas.add(key);   // fica marcada: não será perdida nem substituída por uma atualização da equipe
+      try{ localStorage.setItem(chaveLocal('naosalvo:' + key), JSON.stringify(state[ESTADO_DA_CHAVE[key]])); }catch(e){}
+    }
+    atualizarFaixaNaoSalvo(); return ok;
+  });
+  filasGravacao[key] = final;
+  return final;
 }
+// Alterações que o servidor recusou (ou que falharam por conexão) ficam marcadas e são reenviadas; nunca somem em silêncio.
+const sujas = new Set();
+function atualizarFaixaNaoSalvo(){
+  let f = document.getElementById('faixa-nao-salvo');
+  if(!sujas.size){ if(f) f.remove(); return; }
+  if(!f){ f = document.createElement('div'); f.id = 'faixa-nao-salvo';
+    f.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b42318;color:#fff;padding:10px 16px;font:600 14px system-ui;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;';
+    document.body.appendChild(f); }
+  f.innerHTML = '<span>ATENÇÃO: há alterações que NÃO foram salvas no servidor. Não feche esta página.</span><button style="padding:4px 12px;border-radius:6px;border:0;font-weight:700;cursor:pointer;">Tentar salvar de novo</button>';
+  f.querySelector('button').onclick = reenviarNaoSalvas;
+}
+async function reenviarNaoSalvas(){ for(const k of [...sujas]){ try{ await gravarNoServidor(k); }catch(e){} } }
+setInterval(()=>{ if(sujas.size && gravacoesPendentes===0) reenviarNaoSalvas(); }, 30000);
 async function storeSet(key, value){
   if(CHAVE_LOCAL.test(key)){
     try{ localStorage.setItem(chaveLocal(key), JSON.stringify(value)); return true; }
@@ -1211,7 +1320,7 @@ async function storeDelete(key){
   return storeSet(key, state[ESTADO_DA_CHAVE[key]]);
 }
 window.addEventListener('beforeunload', (e)=>{
-  if(gravacoesPendentes>0){ e.preventDefault(); e.returnValue = ''; }
+  if(gravacoesPendentes>0 || sujas.size){ e.preventDefault(); e.returnValue = ''; }
 });
 
 // Traz alterações feitas por outras pessoas da equipe (ao voltar para a aba e a cada 90 s).
@@ -1225,7 +1334,14 @@ async function atualizarDaEquipe(){
   if(!mudaram.length) return;
   const { data: linhas, error: e2 } = await sb.from('dados_empresa').select('chave, valor, versao').in('chave', mudaram);
   if(e2 || !linhas || gravacoesPendentes>0) return;
-  linhas.forEach(l=>{ versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, l.valor); });
+  const reenviar = [];
+  linhas.forEach(l=>{
+    if(sujas.has(l.chave)){   // há alterações locais não salvas: mescla com o servidor em vez de substituir
+      const loc = state[ESTADO_DA_CHAVE[l.chave]], m = mesclarListas(l.chave, bases[l.chave], loc, l.valor);
+      versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, m.valor); reenviar.push(l.chave);
+    }else{ versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, l.valor); }
+  });
+  reenviar.forEach(k=>gravarNoServidor(k));
   // Não redesenha com um formulário de cadastro aberto, para não atrapalhar quem está digitando.
   if(!state.cadFormOpen) renderApp();
 }
@@ -1280,7 +1396,7 @@ const PERMISSAO_DA_ACAO = {
   'toggle-nav:cad':['cadastros','ver'], 'toggle-module:cad':['cadastros','ver'],
   'go:cad-cliente':['cadastros','ver'], 'go:cad-fornecedor':['cadastros','ver'], 'go:cad-produto':['cadastros','ver'],
   'cad-view':['cadastros','ver'], 'cad-open-form':['cadastros','criar'],
-  'cad-edit':['cadastros','editar'], 'cad-view-edit':['cadastros','editar'], 'cad-delete':['cadastros','editar'],
+  'cad-edit':['cadastros','editar'], 'cad-view-edit':['cadastros','editar'], 'cad-delete':['cadastros','editar'], 'cad-bloq-inativar':['cadastros','editar'], 'cad-sync-abrir':['cadastros','ver'], 'cad-sync-aplicar':['cadastros','ver'],
   'cad-save':['cadastros','salvar'], 'cad-tipo-toggle':['cadastros','salvar'],
   'cadtpl-modo':['cadastros','ver'], 'cadtpl-abrir':['cadastros','ver'],
   'exportar:cot':['cotacoes','ver'], 'exportar:proc':['processos','ver'], 'exportar:cad-cliente':['cadastros','ver'], 'exportar:cad-produto':['cadastros','ver'],
@@ -2458,7 +2574,7 @@ function totaisProcesso(proc){
 }
 
 function podeSalvarProcesso(){ return state.currentProcessoId ? pode('processos','editar') : pode('processos','criar'); }
-const saveDraftProcesso = debounce(()=>{ if(state.procDraft) storeSet('processo:draft', { draft: state.procDraft, id: state.currentProcessoId, aba: state.procTab }); }, 500);
+const saveDraftProcesso = debounce(()=>{ if(state.procDraft) storeSet('processo:draft', { draft: state.procDraft, base: procBase, id: state.currentProcessoId, aba: state.procTab }); }, 500);
 
 // --------- Lista, cards e Template ---------
 // Catálogo de tudo o que pode aparecer na lista ou nos cards: todos os campos das janelas do processo,
@@ -4450,6 +4566,7 @@ async function cadastrarEstoqueDoProcesso(procId){
 }
 // Listas que só existiam neste navegador (o banco ainda não aceitava a chave) sobem sozinhas para o servidor
 function enviarCopiasLocaisAoServidor(v){
+  return;   // v2.52: desligado — nada é gravado sozinho ao abrir o site
   setTimeout(async ()=>{
     const grava = k => { try{ return podeVerChave(k) && (pode(SECAO_DA_CHAVE[k], 'criar') || pode(SECAO_DA_CHAVE[k], 'editar')); }catch(e){ return false; } };
     try{
@@ -4459,6 +4576,11 @@ function enviarCopiasLocaisAoServidor(v){
       if(!v['monitoramento:list'] && (state.monitoramento||[]).length && grava('monitoramento:list')) await persistMonitoramento();
     }catch(e){ console.error('envio das cópias locais', e); }
   }, 3000);
+}
+// Depois de carregar: troca nomes antigos deixados no cadastro e renova os documentos com o que mudou nos cadastros
+function agendarAtualizacaoDosCadastros(){
+  return;   // v2.52: desligado — a atualização dos documentos só roda pelo botão do administrador
+  setTimeout(async ()=>{ try{ if(!podeAtualizarCadastros()) return; await reconciliarCadastros(); await atualizarCadastrosAlterados(); }catch(e){ console.error('atualização dos cadastros', e); } }, 5000);
 }
 /* --- catálogo, lista, cards e template --- */
 const dimEst = c => (c && (c.altura || c.largura || c.comprimento)) ? [c.altura, c.largura, c.comprimento].map(x=>x || '—').join(' × ') + ' cm' : '';
@@ -4729,6 +4851,39 @@ function trkPedidoHtml({ v, achou }){
     <div class="membro-sub">${itens.length} produto${itens.length===1 ? '' : 's'}${porProc.size ? ` em ${porProc.size} processo${porProc.size===1 ? '' : 's'}` : ''}${estoque.length ? ' · ' + estoque.length + ' em estoque' : ''}${sem.length ? ' · ' + sem.length + ' sem vínculo' : ''}</div>
     ${[...porProc.entries()].map(blocoProc).join('')}${blocoEstoque}${blocoSem}${!itens.length ? '<div class="trk-sub">Este pedido não tem produtos.</div>' : ''}</div>`;
 }
+// Diagnóstico (administrador): mostra, passo a passo, por que o Rastreio de Pedido público acharia ou não um pedido
+function trkDiagnosticoHtml(){
+  if(!(usuarioAtual && usuarioAtual.papel==='admin')) return '';
+  const d = state.trkDiag || {}, r = d.dados;
+  const lista = r ? Object.entries(r.listas||{}).map(([k, n])=>`<div class="trk-linha-info"><b>${esc(k)}</b><span>${n===null ? '<span class="badge badge-red">não existe no servidor</span>' : n + ' registro' + (n===1 ? '' : 's')}</span></div>`).join('') : '';
+  return `<div class="card trk-diag"><div class="section-title" style="margin-bottom:6px;">Diagnóstico do Rastreio de Pedido <span class="membro-sub">(só administrador)</span></div>
+    <p class="hint" style="margin:0 0 12px; color:var(--ink-soft); font-size:12.5px;">Digite os mesmos dados que o cliente digita na tela de login. O teste diz se o pedido seria encontrado e, se não, o que está faltando.</p>
+    <div class="field-row" style="grid-template-columns:1fr 1fr auto; align-items:flex-end;">
+      <div class="field"><label>Referência do pedido</label><input data-trk-diag="ref" value="${esc(d.ref||'')}" placeholder="Ex.: PED-0001 ou nº do pedido do cliente" autocomplete="off"></div>
+      <div class="field"><label>CNPJ / CPF do cliente</label><input data-trk-diag="cnpj" value="${esc(d.cnpj||'')}" placeholder="00.000.000/0000-00" autocomplete="off"></div>
+      <div class="btn-row"><button class="btn btn-primary" data-action="trk-diag">${d.carregando ? 'Testando…' : 'Testar'}</button></div></div>
+    ${d.erro ? `<div class="trk-cancelado" style="margin-top:12px;">${esc(d.erro)}</div>` : ''}
+    ${r ? `<div class="trk-proc-bloco"><div class="trk-proc-topo"><span class="badge ${/^Tudo certo/.test(r.motivo) ? 'badge-green' : 'badge-amber'}">${/^Tudo certo/.test(r.motivo) ? 'Pedido seria encontrado' : 'Motivo'}</span></div><p style="margin:10px 0 0; line-height:1.5;">${esc(r.motivo)}</p>
+      <div class="trk-sub">Chave do servidor</div><div class="trk-linha-info"><b>${esc((r.chave||{}).tipo||'')}</b></div>
+      <div class="trk-sub">Listas gravadas no servidor</div><div class="trk-lista">${lista}</div>
+      <div class="trk-sub">CNPJ informado</div><div class="trk-linha-info"><span>Cadastros com esse CNPJ: <b>${r.cnpj.cadastrosComEsseCnpj}</b></span><span>Como Cliente: <b>${r.cnpj.comTipoCliente}</b></span>${r.cnpj.nomes.length ? `<span class="membro-sub">${r.cnpj.nomes.map(esc).join(', ')}</span>` : ''}</div>
+      <div class="trk-sub">Pedidos</div><div class="trk-linha-info"><span>No servidor: <b>${r.pedidos.total}</b></span><span>Do cliente: <b>${r.pedidos.doCliente}</b></span><span>Com essa referência: <b>${r.pedidos.comEssaReferencia}</b></span></div>
+      ${r.pedidos.referenciasDoCliente.length ? `<div class="trk-sub">Referências dos pedidos desse cliente</div><div class="trk-lista">${r.pedidos.referenciasDoCliente.map(x=>`<div class="trk-linha-info">${esc(x)}</div>`).join('')}</div>` : ''}</div>` : ''}</div>`;
+}
+// Com "trailingSlash" no vercel.json, a Vercel pode só entregar a função com a barra final: tenta sem e, se der 404, com barra
+async function fetchApi(caminho, opcoes){
+  const r = await fetch(caminho, opcoes);
+  if(r.status===404){ try{ const r2 = await fetch(caminho + '/', opcoes); if(r2.status!==404) return r2; }catch(e){} }
+  return r;
+}
+async function sondarFuncaoApi(caminho){
+  const sonda = async c=>{ try{
+    const r = await fetch(c, { method:'GET', headers:{ Accept:'application/json' } }); let j = null; try{ j = await r.json(); }catch(e){}
+    const nossa = !!(j && (j.erro==='metodo' || j.funcao));   // só a nossa função devolve isso; a Vercel devolve a própria página de erro
+    return `${r.status}${nossa ? ' (a função respondeu)' : (r.status===404 ? ' (a Vercel não achou a função)' : '')}`;
+  }catch(e){ return 'sem resposta'; } };
+  return `sem barra: ${await sonda(caminho)} · com barra: ${await sonda(caminho + '/')}`;
+}
 function renderTracking(){
   const t = state.trk = state.trk || { q:'' }, r = trackingBuscar(t.q), total = r.processos.length + r.pedidos.length;
   const msg = !String(t.q||'').trim() ? '' : normTrk(t.q).length<3 ? '<div class="empty"><h3>Digite pelo menos 3 caracteres</h3></div>' : !total ? `<div class="empty">${ICONS.search || ''}<h3>Nada encontrado para "${esc(t.q)}"</h3><p>Confira o número do Booking, MBL, HBL, MAWB, HAWB ou do pedido do cliente.</p></div>` : '';
@@ -4741,11 +4896,27 @@ function renderTracking(){
     <div class="btn-row"><button class="btn btn-primary" data-action="trk-buscar">${ICONS.search || ''} Rastrear</button><button class="btn btn-ghost" data-action="trk-limpar">Limpar</button></div></div></div>
   ${msg}
   ${r.pedidos.length ? `<div class="trk-bloco">${r.pedidos.map(trkPedidoHtml).join('')}</div>` : ''}
-  ${r.processos.length ? `<div class="trk-bloco">${r.processos.map(trkProcessoHtml).join('')}</div>` : ''}`;
+  ${r.processos.length ? `<div class="trk-bloco">${r.processos.map(trkProcessoHtml).join('')}</div>` : ''}
+  ${trkDiagnosticoHtml()}`;
 }
 function acaoTracking(cmd, a1){
   if(cmd==='trk-buscar'){ const el = document.querySelector('[data-trk-q]'); state.trk = { q:el ? el.value : (state.trk||{}).q || '' }; renderApp(); return true; }
   if(cmd==='trk-limpar'){ state.trk = { q:'' }; renderApp(); return true; }
+  if(cmd==='trk-diag'){
+    if(!(usuarioAtual && usuarioAtual.papel==='admin')) return true;
+    const v = k => { const el = document.querySelector(`[data-trk-diag="${k}"]`); return el ? el.value : ''; };
+    const ref = v('ref'), cnpj = v('cnpj'); state.trkDiag = { ref, cnpj, carregando:true }; renderApp();
+    (async()=>{
+      try{
+        const { data } = await sb.auth.getSession(), token = data && data.session ? data.session.access_token : '';
+        const resp = await fetchApi('/api/rastreio-pedido', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + token }, body:JSON.stringify({ diagnostico:true, referencia:ref, cnpj }) });
+        let j = {}; try{ j = await resp.json(); }catch(e){}
+        state.trkDiag = j && j.ok ? { ref, cnpj, dados:j } : { ref, cnpj, erro: (j && j.mensagem) || (resp.status===404 ? 'A função /api/rastreio-pedido não foi encontrada (erro 404; ' + await sondarFuncaoApi('/api/rastreio-pedido') + '). Confira se api/rastreio-pedido.mjs está no GitHub e se o vercel.json tem as regras de /api (rode o publicar.bat do pacote mais novo).' : 'A função não respondeu (código ' + resp.status + ').') };
+      }catch(e){ state.trkDiag = { ref, cnpj, erro:'Não foi possível chamar a função: ' + (e && e.message ? e.message : e) }; }
+      renderApp();
+    })();
+    return true;
+  }
   if(cmd==='trk-buscar-ref'){ state.trk = { q:a1 }; renderApp(); try{ window.scrollTo(0, 0); }catch(e){} return true; }
   return false;
 }
@@ -4919,21 +5090,21 @@ async function sincronizarEmpresa(antes, depois, opcoes){
 }
 // Produto alterado no cadastro
 async function sincronizarProduto(antes, depois, opcoes){
-  const de = String(antes.nome||'').trim(), para = String(depois.nome||'').trim(), cont = {}, so = !!(opcoes && opcoes.soNome);
+  const de = String(antes.nome||'').trim(), para = String(depois.nome||'').trim(), cont = {}, so = !!(opcoes && opcoes.soNome), precoMudou = numV(antes.precoSaida)!==numV(depois.precoSaida);
   const conta = (tag, m)=>{ if(m>0) cont[tag] = (cont[tag]||0) + 1; };
   const casa = nome => nome===de || nome===para;
   (state.processosIndex||[]).forEach(p=>{ let m = 0;
-    (((p.produto||{}).fornecedores)||[]).forEach(fo=>(fo.itens||[]).forEach(it=>{ if(!casa(it.produto)) return;
-      m += mudaCampo(it, 'produto', para); if(!so){ m += mudaCampo(it, 'ncm', depois.ncm); m += mudaCampo(it, 'unidade', depois.unidadeMedida); m += mudaCampo(it, 'descricao', depois.descricao); m += mudaCampo(it, 'pesoLiquido', depois.pesoLiquido); } }));
+    (((p.produto||{}).fornecedores)||[]).forEach(fo=>(fo.itens||[]).forEach(it=>{ if(!(casa(it.produto) || (it.produtoId && it.produtoId===depois.id))) return;
+      m += mudaCampo(it, 'produto', para); m += mudaCampo(it, 'produtoId', depois.id); if(!so){ m += mudaCampo(it, 'ncm', depois.ncm); m += mudaCampo(it, 'unidade', depois.unidadeMedida); m += mudaCampo(it, 'descricao', depois.descricao); m += mudaCampo(it, 'pesoLiquido', depois.pesoLiquido); } }));
     conta('proc', m); });
   (state.cotacoesIndex||[]).forEach(c=>{ let m = 0; ((c.dados||{}).produtos||[]).forEach(l=>{ if(casa(l.produto)) m += mudaCampo(l, 'produto', para); }); conta('cot', m); });
   (state.cotacoesFormalIndex||[]).forEach(c=>{ let m = 0; ((c.dados||{}).produtos||[]).forEach(l=>{ if(casa(l.produto)){ m += mudaCampo(l, 'produto', para); if(!so){ m += mudaCampo(l, 'ncm', depois.ncm); m += mudaCampo(l, 'pesoLiquido', depois.pesoLiquido); } } }); conta('cotf', m); });
   [state.dados, state.dadosFormal].forEach(d=>((d||{}).produtos||[]).forEach(l=>{ if(casa(l.produto)) l.produto = para; }));
   [['vcot', state.vendasCot], ['vped', state.vendasPed]].forEach(([tag, lista])=>(lista||[]).forEach(v=>{ let m = 0;
-    (v.itens||[]).forEach(i=>{ if(i.produtoId!==depois.id && !casa(i.descricao)) return;
+    (v.itens||[]).forEach(i=>{ if(i.produtoId!==depois.id && !casa(i.descricao) && !(depois.codigoInterno && i.sku===depois.codigoInterno)) return;
       m += mudaCampo(i, 'produtoId', depois.id); m += mudaCampo(i, 'descricao', para);
       if(!so){ m += mudaCampo(i, 'sku', depois.codigoInterno); m += mudaCampo(i, 'un', depois.unidadeMedida); m += mudaCampo(i, 'ncm', depois.ncm); m += mudaCampo(i, 'pesoBruto', depois.pesoBruto); m += mudaCampo(i, 'pesoLiquido', depois.pesoLiquido);
-        if(vendaAberta(v) && numV(depois.precoSaida)>0) m += mudaCampo(i, 'precoUn', strV(numV(depois.precoSaida))); } });
+        if(precoMudou && vendaAberta(v) && numV(depois.precoSaida)>0 && (!numV(i.precoUn) || Math.abs(numV(i.precoUn) - numV(antes.precoSaida))<0.005)) m += mudaCampo(i, 'precoUn', strV(numV(depois.precoSaida))); } });   // preço negociado diferente do cadastro não é mexido
     conta(tag, m); }));
   (state.estoque||[]).forEach(e=>{ if(!((e.cad && e.cad.produtoId===depois.id) || casa(e.produto))) return; let m = 0;
     m += mudaCampo(e, 'produto', para);
@@ -4953,6 +5124,176 @@ async function reconciliarCadastros(){
   for(const e of (state.clientes||[])) for(const velho of (e.nomesAnteriores||[])){ if(!velho || nomesVivos.has(velho)) continue; soma(await sincronizarEmpresa({ nomeFantasia:velho }, e, { soNome:true })); }
   for(const pr of (state.produtos||[])) for(const velho of (pr.nomesAnteriores||[])){ if(!velho || nomesVivos.has(velho)) continue; soma(await sincronizarProduto({ nome:velho }, pr, { soNome:true })); }
   return cont;
+}
+
+/* =========================== Cadastros: atualizar tudo, vínculos e inativação =========================== */
+const ativoCad = e => String((e && e.status) || 'ATIVO').toUpperCase()!=='INATIVO';
+const chaveNome = x => normBuscaV(x).replace(/[^a-z0-9]/g, '');
+const tokensNome = x => new Set(normBuscaV(x).split(/[^a-z0-9]+/).filter(Boolean).map(t=>t.replace(/^(\d+)[a-z]{1,3}$/, '$1')));   // "1,80m" e "1,80" são o mesmo
+// 0 a 1: quanto dois nomes se parecem (um nome inteiro dentro do outro conta como 0,9)
+function similaridadeNomes(a, b){
+  const A = tokensNome(a), B = tokensNome(b); if(!A.size || !B.size) return 0;
+  const inter = [...A].filter(t=>B.has(t)).length, uniao = new Set([...A, ...B]).size;
+  return inter===Math.min(A.size, B.size) ? Math.max(inter/uniao, 0.9) : inter/uniao;
+}
+const nomesDaEmpresaCad = e => [nomeEmpresaCad(e), e.razaoSocial, e.nomeFantasia, ...(e.nomesAnteriores||[])].filter(Boolean);
+const nomesDoProdutoCad = p => [p.nome, ...(p.nomesAnteriores||[])].filter(Boolean);
+const CHAVES_EMPRESA_PROC = ['fornecedor', 'agenteCarga', 'despachante', 'prestador'];
+// Percorre os documentos e junta os nomes de empresas e de produtos que eles usam (e onde)
+function coletarNomesUsados(){
+  const emp = new Map(), prod = new Map();
+  const add = (m, nome, onde)=>{ const n = String(nome||'').trim(); if(!n) return; const x = m.get(n) || { nome:n, onde:new Set() }; x.onde.add(onde); m.set(n, x); };
+  const walk = (o, fn)=>{ if(Array.isArray(o)) return o.forEach(x=>walk(x, fn)); if(o && typeof o==='object') for(const k of Object.keys(o)){ if(typeof o[k]==='string') fn(k, o[k]); else walk(o[k], fn); } };
+  (state.processosIndex||[]).forEach(p=>{
+    add(emp, p.cliente && p.cliente.nome, p.id); add(emp, p.armazenagem && p.armazenagem.terminal && p.armazenagem.terminal.nome, p.id);
+    walk(p, (k, v)=>{ if(CHAVES_EMPRESA_PROC.includes(k)) add(emp, v, p.id); });
+    (((p.produto||{}).fornecedores)||[]).forEach(fo=>(fo.itens||[]).forEach(it=>add(prod, it.produto, p.id)));
+  });
+  [['COT', state.cotacoesIndex], ['COTF', state.cotacoesFormalIndex]].forEach(([pre, lista])=>(lista||[]).forEach(c=>{ const d = c.dados || {}, id = c.id || pre;
+    add(emp, d.cliente, id); add(emp, d.armazenagemTerminal, id); (d.produtos||[]).forEach(l=>{ add(emp, l.fornecedor, id); add(prod, l.produto, id); }); }));
+  [state.vendasCot, state.vendasPed].forEach(lista=>(lista||[]).forEach(v=>{
+    if(!(v.clienteId && (state.clientes||[]).some(c=>c.id===v.clienteId))) add(emp, v.cliente, v.id);   // com vínculo por id o nome é renovado pelo cadastro
+    add(emp, v.transportadorNome, v.id);
+    (v.itens||[]).forEach(i=>{ if((i.produtoId && (state.produtos||[]).some(p=>p.id===i.produtoId)) || (i.sku && (state.produtos||[]).some(p=>p.codigoInterno===i.sku))) return; add(prod, i.descricao, v.id); }); }));
+  (state.estoque||[]).forEach(e=>{ ['cliente', 'fornecedor', 'terminal'].forEach(k=>add(emp, e[k], e.id)); add(prod, e.produto, e.id); });
+  (state.monitoramento||[]).forEach(m=>add(emp, m.cliente, m.id || 'monitoramento'));
+  return { emp, prod };
+}
+const soDeCotacao = onde => [...onde].every(id=>/^(COT|COTF|VCOT)/.test(String(id)));
+// Compara os nomes usados nos documentos com o cadastro: o que é só outra grafia/nome anterior, o que é parecido (confirmar) e o que não tem cadastro
+function varrerCadastros(){
+  const usados = coletarNomesUsados(), tipos = { empresa:{ lista:state.clientes||[], nomes:nomesDaEmpresaCad, atual:nomeEmpresaCad, mapa:usados.emp }, produto:{ lista:state.produtos||[], nomes:nomesDoProdutoCad, atual:p=>p.nome, mapa:usados.prod } };
+  const exatos = [], aprox = [], semCadastro = [], ambiguos = [];
+  Object.entries(tipos).forEach(([tipo, t])=>{
+    const idx = new Map(); t.lista.forEach(e=>t.nomes(e).forEach(n=>{ const k = chaveNome(n); const l = idx.get(k) || []; if(!l.includes(e)) l.push(e); idx.set(k, l); }));
+    const achados = new Map(), pendentes = [];   // chave do nome → cadastro encontrado
+    [...t.mapa.values()].forEach(({ nome, onde })=>{
+      const k = chaveNome(nome), cand = idx.get(k);
+      if(cand && cand.length===1){ achados.set(k, { kind:'exato', entry:cand[0] }); if(t.atual(cand[0])!==nome) exatos.push({ tipo, de:nome, entry:cand[0], onde:[...onde] }); return; }
+      if(cand && cand.length>1){ ambiguos.push({ tipo, nome, onde:[...onde] }); return; }
+      if(soDeCotacao(onde)){ pendentes.push({ nome, onde }); return; }   // na cotação o nome pode ser digitado à mão
+      const pontos = t.lista.map(e=>({ e, s:Math.max(0, ...t.nomes(e).map(n=>similaridadeNomes(nome, n))) })).sort((a, b)=>b.s - a.s), m1 = pontos[0], m2 = pontos[1];
+      if(m1 && m1.s>=0.6 && (!m2 || m1.s - m2.s>=0.15)){ achados.set(k, { kind:'aprox', entry:m1.e, nota:m1.s }); aprox.push({ tipo, de:nome, entry:m1.e, nota:m1.s, onde:[...onde] }); }
+      else semCadastro.push({ tipo, nome, onde:[...onde] });
+    });
+    // o mesmo nome (só maiúsculas/acento diferentes) usado apenas em cotações acompanha a decisão tomada para os outros documentos
+    pendentes.forEach(({ nome, onde })=>{ const h = achados.get(chaveNome(nome)); if(h) (h.kind==='exato' ? exatos : aprox).push({ tipo, de:nome, entry:h.entry, nota:h.nota, onde:[...onde] }); });
+  });
+  return { exatos, aprox, semCadastro, ambiguos };
+}
+const todasEntradasCad = () => [...(state.clientes||[]).map(entry=>({ tipo:'empresa', entry })), ...(state.produtos||[]).map(entry=>({ tipo:'produto', entry }))];
+// Troca os nomes antigos/parecidos pelo nome do cadastro e renova, em todos os documentos, os dados que vêm do cadastro
+async function aplicarVarredura(v, op){
+  const total = {}, soma = c=>Object.entries(c).forEach(([t, n])=>{ total[t] = (total[t]||0) + n; });
+  const porEntrada = new Map(), juntar = l=>l.forEach(x=>{ const k = x.tipo + ':' + x.entry.id; const g = porEntrada.get(k) || { tipo:x.tipo, entry:x.entry, aliases:new Set() }; g.aliases.add(x.de); porEntrada.set(k, g); });
+  juntar(v.exatos); if(op.aproximados) juntar(v.aprox);
+  for(const g of porEntrada.values()) for(const alias of g.aliases)
+    soma(g.tipo==='empresa' ? await sincronizarEmpresa({ nomeFantasia:alias }, g.entry, { semGravar:true }) : await sincronizarProduto({ nome:alias, precoSaida:g.entry.precoSaida }, g.entry, { semGravar:true }));
+  for(const r of (op.renovar || []))
+    soma(r.tipo==='empresa' ? await sincronizarEmpresa(r.entry, r.entry, { semGravar:true }) : await sincronizarProduto(r.entry, r.entry, { semGravar:true }));
+  if(Object.keys(total).length) await gravarSincronizado(Object.keys(total));
+  return total;
+}
+/* --- impressão digital dos cadastros: só renova o que mudou desde a última vez neste computador --- */
+const hashSimples = str => { let h = 5381; for(let i=0; i<str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return String(h); };
+const fpEntradaCad = (tipo, e) => hashSimples(JSON.stringify(tipo==='empresa'
+  ? [nomeEmpresaCad(e), e.razaoSocial, e.nomeFantasia, e.cnpjCpf, e.status, e.tiposCadastro, contatoPrincipalEmpresa(e), (e.enderecos||[])[0] && e.enderecos[0].pais]
+  : [e.nome, e.codigoInterno, e.ncm, e.unidadeMedida, e.descricao, e.pesoBruto, e.pesoLiquido, e.status]));
+const lerFpCad = () => { try{ return JSON.parse(localStorage.getItem(chaveLocal('cad:fp')) || '{}'); }catch(e){ return {}; } };
+const gravarFpCad = mapa => { try{ localStorage.setItem(chaveLocal('cad:fp'), JSON.stringify(mapa)); }catch(e){} };
+const podeAtualizarCadastros = () => { try{ return !!(usuarioAtual && (usuarioAtual.papel==='admin' || pode('cadastros', 'editar'))); }catch(e){ return false; } };
+// Ao abrir o site: cadastros novos ou alterados são refletidos nos documentos (só nomes exatos; os parecidos pedem confirmação)
+async function atualizarCadastrosAlterados(){
+  if(!podeAtualizarCadastros()) return null;
+  const fp = lerFpCad(), todas = todasEntradasCad(), alteradas = todas.filter(r=>fp[r.tipo + ':' + r.entry.id]!==fpEntradaCad(r.tipo, r.entry));
+  if(!alteradas.length) return {};
+  const total = await aplicarVarredura(varrerCadastros(), { aproximados:false, renovar:alteradas });
+  const novo = {}; todas.forEach(r=>{ novo[r.tipo + ':' + r.entry.id] = fpEntradaCad(r.tipo, r.entry); }); gravarFpCad(novo);
+  return total;
+}
+/* --- vínculos: onde um cadastro é usado --- */
+function cadVinculos(tipo, item){
+  const r = { processos:[], cotacoes:[], pedidos:[], estoque:[], monitoramento:[] }, add = (l, id)=>{ if(id && !l.includes(id)) l.push(id); };
+  const produto = CAD_CONFIG[tipo].richKind==='produto';
+  const nomes = new Set((produto ? nomesDoProdutoCad(item) : nomesDaEmpresaCad(item)).map(chaveNome));
+  try{ const vr = varrerCadastros(); [...vr.exatos, ...vr.aprox].forEach(x=>{ if(x.entry.id===item.id && x.tipo===(produto ? 'produto' : 'empresa')) nomes.add(chaveNome(x.de)); }); }catch(e){}   // nomes antigos ou parecidos ainda não atualizados também contam como vínculo
+  const casa = n => !!n && nomes.has(chaveNome(n));
+  if(produto){
+    (state.processosIndex||[]).forEach(p=>(((p.produto||{}).fornecedores)||[]).forEach(fo=>(fo.itens||[]).forEach(it=>{ if((it.produtoId && it.produtoId===item.id) || casa(it.produto)) add(r.processos, p.id); })));
+    [state.cotacoesIndex, state.cotacoesFormalIndex].forEach(l=>(l||[]).forEach(c=>{ if(((c.dados||{}).produtos||[]).some(x=>casa(x.produto))) add(r.cotacoes, c.id); }));
+    (state.vendasCot||[]).forEach(v=>{ if((v.itens||[]).some(i=>i.produtoId===item.id || casa(i.descricao) || (item.codigoInterno && i.sku===item.codigoInterno))) add(r.cotacoes, v.id); });
+    (state.vendasPed||[]).forEach(v=>{ if((v.itens||[]).some(i=>i.produtoId===item.id || casa(i.descricao) || (item.codigoInterno && i.sku===item.codigoInterno))) add(r.pedidos, v.id); });
+    (state.estoque||[]).forEach(e=>{ if((e.cad && e.cad.produtoId===item.id) || casa(e.produto)) add(r.estoque, e.id); });
+  } else {
+    (state.processosIndex||[]).forEach(p=>{ let achou = casa(p.cliente && p.cliente.nome) || casa(p.armazenagem && p.armazenagem.terminal && p.armazenagem.terminal.nome);
+      if(!achou){ const walk = o=>{ if(achou) return; if(Array.isArray(o)) return o.forEach(walk); if(o && typeof o==='object') for(const k of Object.keys(o)){ if(typeof o[k]==='string'){ if(CHAVES_EMPRESA_PROC.includes(k) && casa(o[k])) achou = true; } else walk(o[k]); } }; walk(p); }
+      if(achou) add(r.processos, p.id); });
+    const dosDados = d => casa(d.cliente) || casa(d.armazenagemTerminal) || (d.produtos||[]).some(l=>casa(l.fornecedor));
+    [state.cotacoesIndex, state.cotacoesFormalIndex].forEach(l=>(l||[]).forEach(c=>{ if(dosDados(c.dados||{})) add(r.cotacoes, c.id); }));
+    (state.vendasCot||[]).forEach(v=>{ if(v.clienteId===item.id || casa(v.cliente) || casa(v.transportadorNome)) add(r.cotacoes, v.id); });
+    (state.vendasPed||[]).forEach(v=>{ if(v.clienteId===item.id || casa(v.cliente) || casa(v.transportadorNome)) add(r.pedidos, v.id); });
+    (state.estoque||[]).forEach(e=>{ if(casa(e.cliente) || casa(e.fornecedor) || casa(e.terminal)) add(r.estoque, e.id); });
+    (state.monitoramento||[]).forEach(m=>{ if(casa(m.cliente)) add(r.monitoramento, m.id || 'monitoramento'); });
+  }
+  r.total = r.processos.length + r.cotacoes.length + r.pedidos.length + r.estoque.length + r.monitoramento.length;
+  return r;
+}
+function cadBloqueioHtml(){
+  const b = state.cadBloqueio; if(!b) return '';
+  const v = b.vinc, linha = (rot, l)=>l.length ? `<div class="trk-linha-info"><b>${rot}</b><span>${l.slice(0, 8).map(esc).join(', ')}${l.length>8 ? ` e mais ${l.length - 8}` : ''}</span></div>` : '';
+  let ed = false; try{ ed = pode('cadastros', 'editar'); }catch(e){}
+  return `<div class="proc-modal-fundo" data-action="cad-bloq-fechar"><div class="proc-modal rel-escolha" data-action="proc-modal-nada" role="alertdialog" aria-modal="true" style="width:min(640px,100%);">
+    <div class="proc-modal-topo"><div class="proc-modal-titulo">Este cadastro não pode ser excluído</div></div>
+    <p style="margin:0 0 12px; color:var(--ink-soft); line-height:1.5;"><b>${esc(b.nome)}</b> está vinculado a documentos do sistema. Para manter o histórico, um cadastro vinculado <b>não pode ser excluído</b>, apenas <b>inativado</b>. Inativo, ele continua nos documentos que já existem, mas deixa de aparecer nas opções de preenchimento.</p>
+    <div class="trk-lista">${linha('Processos', v.processos)}${linha('Cotações', v.cotacoes)}${linha('Pedidos de venda', v.pedidos)}${linha('Estoque', v.estoque)}${linha('Monitoramento de Carga', v.monitoramento)}</div>
+    <div class="btn-row" style="justify-content:flex-end; gap:8px; margin-top:16px;"><button class="btn btn-ghost" data-action="cad-bloq-fechar">Entendi</button>${ed && b.ativo ? `<button class="btn btn-primary" data-action="cad-bloq-inativar">Inativar cadastro</button>` : ''}</div>
+  </div></div>`;
+}
+async function acaoCadBloqueio(cmd){
+  const b = state.cadBloqueio; if(!b) return true;
+  if(cmd==='cad-bloq-fechar'){ state.cadBloqueio = null; renderApp(); return true; }
+  if(cmd==='cad-bloq-inativar'){
+    const cfg = CAD_CONFIG[b.tipo], item = state[cfg.stateKey].find(x=>x.id===b.id); state.cadBloqueio = null;
+    if(item){ item.status = 'INATIVO'; await persistCadastro(b.tipo); toast(`"${b.nome}" foi inativado.`, 'ok'); }
+    renderApp(); return true;
+  }
+  return false;
+}
+/* --- janela "Atualizar documentos com o cadastro" (administrador) --- */
+const cadSyncBotaoHtml = () => (usuarioAtual && usuarioAtual.papel==='admin') ? `<button class="btn btn-ghost" data-action="cad-sync-abrir" title="Atualiza processos, produção, financeiro, vendas e tracking com os dados mais recentes dos cadastros">${ICONS.refresh || ICONS.check} Atualizar documentos com o cadastro</button>` : '';
+function cadSyncHtml(){
+  const c = state.cadSync; if(!c) return '';
+  const rot = x=>x.tipo==='empresa' ? 'empresa' : 'produto', ondeTxt = l=>l.slice(0, 4).map(esc).join(', ') + (l.length>4 ? ` +${l.length - 4}` : '');
+  let corpo, botoes;
+  if(c.fase==='executando'){ corpo = '<p>Atualizando os documentos…</p>'; botoes = ''; }
+  else if(c.fase==='resultado'){
+    const r = c.resultado, sem = c.v.semCadastro;
+    corpo = `<p style="margin:0 0 10px;">${resumoSinc(r) ? `Atualizado em: <b>${resumoSinc(r)}</b>.` : 'Os documentos já estavam de acordo com o cadastro.'}</p>
+      ${sem.length ? `<div class="trk-sub">Nomes usados em documentos que não existem no cadastro (${sem.length})</div><div class="trk-lista" style="max-height:220px; overflow:auto;">${sem.map(x=>`<div class="trk-linha-info"><b>${esc(x.nome)}</b><span class="membro-sub">${rot(x)} · ${ondeTxt(x.onde)}</span></div>`).join('')}</div><p class="hint" style="margin:8px 0 0; font-size:12px; color:var(--ink-soft);">Cadastre ou renomeie no cadastro; esses itens ficam como estão.</p>` : ''}`;
+    botoes = '<button class="btn btn-primary" data-action="cad-sync-fechar">Fechar</button>';
+  } else {
+    const v = c.v;
+    corpo = `<p style="margin:0 0 10px; color:var(--ink-soft); line-height:1.5;">Compara o que está escrito nos processos, cotações, pedidos, estoque e monitoramento com os cadastros de <b>Clientes e Empresas</b> e <b>Produtos</b>, e atualiza nomes, SKU, NCM, unidade, descrição, peso, CNPJ e contatos. Produção, Financeiro e Tracking acompanham os processos e pedidos.</p>
+      <div class="trk-linha-info"><b>${v.exatos.length}</b><span>nome${v.exatos.length===1 ? '' : 's'} com outra grafia ou nome anterior (atualização segura)</span></div>
+      ${v.aprox.length ? `<div class="trk-sub">Nomes parecidos — confirme (${v.aprox.length})</div><div class="trk-lista" style="max-height:230px; overflow:auto;">${v.aprox.map(x=>`<div class="trk-linha-info"><b>${esc(x.de)}</b><span>→</span><b>${esc(x.tipo==='empresa' ? nomeEmpresaCad(x.entry) : x.entry.nome)}</b><span class="membro-sub">${rot(x)} · usado em ${ondeTxt(x.onde)}</span></div>`).join('')}</div>` : '<p class="membro-sub" style="margin:8px 0 0;">Nenhum nome parecido para confirmar.</p>'}
+      ${v.semCadastro.length ? `<p class="membro-sub" style="margin:10px 0 0;">${v.semCadastro.length} nome${v.semCadastro.length===1 ? '' : 's'} sem correspondência no cadastro (aparecem no fim).</p>` : ''}`;
+    botoes = `<button class="btn btn-ghost" data-action="cad-sync-fechar">Cancelar</button><button class="btn ${v.aprox.length ? 'btn-ghost' : 'btn-primary'}" data-action="cad-sync-aplicar:exatos">Atualizar${v.aprox.length ? ' só os seguros' : ''}</button>${v.aprox.length ? '<button class="btn btn-primary" data-action="cad-sync-aplicar:todos">Atualizar também os parecidos</button>' : ''}`;
+  }
+  return `<div class="proc-modal-fundo" data-action="${c.fase==='executando' ? 'proc-modal-nada' : 'cad-sync-fechar'}"><div class="proc-modal rel-escolha" data-action="proc-modal-nada" role="dialog" aria-modal="true" style="width:min(760px,100%);">
+    <div class="proc-modal-topo"><div class="proc-modal-titulo">Atualizar documentos com o cadastro</div></div>${corpo}
+    <div class="btn-row" style="justify-content:flex-end; gap:8px; flex-wrap:wrap; margin-top:16px;">${botoes}</div></div></div>`;
+}
+async function acaoCadSync(cmd, a1){
+  if(!(usuarioAtual && usuarioAtual.papel==='admin')) return true;
+  if(cmd==='cad-sync-abrir'){ state.cadSync = { fase:'previa', v:varrerCadastros() }; renderApp(); return true; }
+  if(cmd==='cad-sync-fechar'){ state.cadSync = null; renderApp(); return true; }
+  if(cmd==='cad-sync-aplicar'){
+    const c = state.cadSync; if(!c) return true; const v = c.v; c.fase = 'executando'; renderApp();
+    try{ c.resultado = await aplicarVarredura(v, { aproximados:a1==='todos', renovar:todasEntradasCad() }); }catch(e){ console.error(e); c.resultado = {}; toast('Não foi possível atualizar tudo. Tente de novo.'); }
+    const novo = {}; todasEntradasCad().forEach(r=>{ novo[r.tipo + ':' + r.entry.id] = fpEntradaCad(r.tipo, r.entry); }); gravarFpCad(novo);
+    c.v = varrerCadastros(); c.fase = 'resultado'; renderApp(); return true;
+  }
+  return false;
 }
 
 /* =========================== Financeiro (resumo de custos de todos os processos) =========================== */
@@ -5570,6 +5911,7 @@ function onProcessoInput(el, evento){
 
 function novoNumeroProcesso(){ return (state.processosIndex||[]).reduce((m,p)=>Math.max(m, p.seq||0), 0) + 1; }
 
+let procBase = null;   // cópia do processo como estava ao abrir (base da mescla)
 async function salvarProcesso(){
   const p = state.procDraft;
   sincronizarContainersProc(p);
@@ -5585,6 +5927,10 @@ async function salvarProcesso(){
   const copia = JSON.parse(JSON.stringify(p));
   if(state.currentProcessoId){
     const i = state.processosIndex.findIndex(x=>x.id===state.currentProcessoId);
+    if(i>=0 && procBase && procBase.id===state.currentProcessoId){   // preserva o que outras pessoas lançaram desde que este processo foi aberto
+      const atual = state.processosIndex[i];
+      if(!_eq(atual, procBase)){ const m = merge3(procBase, copia, atual); Object.keys(copia).forEach(k=>delete copia[k]); Object.assign(copia, m); }
+    }
     if(i<0){ toast('Este processo foi excluído por outra pessoa. Ele será salvo como novo.'); state.currentProcessoId = null; return salvarProcesso(); }
     copia.id = state.currentProcessoId; copia.seq = state.processosIndex[i].seq; copia.criadoEm = state.processosIndex[i].criadoEm;
     copia.atualizadoEm = agora; copia.atualizadoPor = usuarioAtual.nome || usuarioAtual.email;
@@ -5600,7 +5946,7 @@ async function salvarProcesso(){
   if(!ok) return;
   // O número pode ter mudado na mescla (outra pessoa salvou o mesmo número ao mesmo tempo).
   const salvo = state.processosIndex.find(x=>x.id===state.currentProcessoId);
-  if(salvo){ state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(salvo))); }
+  if(salvo){ state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(salvo))); procBase = JSON.parse(JSON.stringify(salvo)); }
   saveDraftProcesso();
   toast('Processo ' + state.currentProcessoId + ' salvo.', 'ok');
   if(salvo && statusProc(salvo)==='finalizado' && salvo.cadastrarEstoque==='sim'){   // escolheu "Sim" na pergunta ao finalizar
@@ -5635,7 +5981,7 @@ function procAplicarFoco(){
 function abrirProcesso(id){
   const p = (state.processosIndex||[]).find(x=>x.id===id);
   if(!p) return toast('Processo não encontrado.');
-  state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(p)));
+  state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(p))); procBase = JSON.parse(JSON.stringify(p));
   state.currentProcessoId = id;
   state.procTab = 'cliente';
   saveDraftProcesso();
@@ -6218,7 +6564,7 @@ function barraCadastroTpl(tipo, total, filtrados){
   const algum = filtros.some(f=>filtroCadAtivo(tipo, f));
   const aberto = state.cadTemplateAberto===tipo;
   return `<div class="proc-barra">
-    <div class="btn-row">${!state.cadFormOpen ? `<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${CAD_CONFIG[tipo].singular}</button>` : ''}</div>
+    <div class="btn-row">${!state.cadFormOpen ? `${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${CAD_CONFIG[tipo].singular}</button>` : ''}</div>
     <div class="btn-row proc-barra-dir">
       <div class="modo-toggle" role="group" aria-label="Formato de visualização">
         <button class="${prefs.modo==='lista'?'active':''}" data-action="cadtpl-modo:${tipo}:lista">Lista</button>
@@ -6543,7 +6889,7 @@ const ESTADOS = [
   {uf:'SP',aliq:0.18},{uf:'SE',aliq:0.18},{uf:'TO',aliq:0.18},
 ];
 const LIMITE_SIMPLIFICADA_USD = 3000;
-const MAX_PRODUTOS = 20;
+const MAX_PRODUTOS = Infinity;   // sem limite de produtos por cotação
 
 /* --------------------------- Catálogo de Containers -------------------------- */
 // Dimensões internas em cm, pesos em kg. Fonte: especificação padrão pier2pier.com
@@ -7135,9 +7481,14 @@ async function loadInitialData(){
   state.vendasPed = (v['vendasPed:list'] || lerCopiaLocalVendas('ped') || []).map(x=>normalizarVenda(x, 'ped'));
   state.estoque = v['estoque:list'] || lerCopiaLocalEstoque() || [];
   enviarCopiasLocaisAoServidor(v);
+  agendarAtualizacaoDosCadastros();
+  migrarAnexosAntigos();
   if(v['processo:draft'] && v['processo:draft'].draft){
     state.procDraft = normalizarProcesso(v['processo:draft'].draft);
     state.currentProcessoId = v['processo:draft'].id || null;
+    { const rd = v['processo:draft'], noServ = (state.processosIndex||[]).find(x=>x.id===rd.id);
+      if(noServ && rd.base && !_eq(noServ, rd.base)){ state.procDraft = normalizarProcesso(merge3(rd.base, rd.draft, noServ)); }   // rascunho antigo + o que mudou no servidor
+      procBase = noServ ? JSON.parse(JSON.stringify(noServ)) : null; }
     state.procTab = v['processo:draft'].aba || 'cliente';
   }
   await importarDadosAntigos(v);
@@ -7377,7 +7728,7 @@ const monPaisPt = n => MON_PAISES[n] || n || '';
 async function monChamarApi(m){
   const { data } = await sb.auth.getSession();
   const token = data && data.session && data.session.access_token;
-  const r = await fetch('/api/rastreio', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + (token||'') },
+  const r = await fetchApi('/api/rastreio', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + (token||'') },
     body: JSON.stringify({ container: monNumero(m), scac: String(m.scac||'AUTO').toUpperCase().trim() || 'AUTO' }) });
   let corpo = null; try{ corpo = await r.json(); }catch(e){}
   let destino = ''; try{ destino = new URL(r.url).pathname; }catch(e){}
@@ -7457,7 +7808,7 @@ async function monRastrearTodos(){
 async function monTestarApi(){
   state.monDiag = { ok:null, texto:'Testando a função de rastreio…' }; renderApp();
   try{
-    const r = await fetch('/api/rastreio', { method:'GET', headers:{ Accept:'application/json' } });
+    const r = await fetchApi('/api/rastreio', { method:'GET', headers:{ Accept:'application/json' } });
     const tipo = r.headers.get('content-type') || '';
     let j = null; if(/json/i.test(tipo)){ try{ j = await r.json(); }catch(e){} }
     let destino = ''; try{ destino = new URL(r.url).pathname; }catch(e){}
@@ -8100,7 +8451,7 @@ const ROUTE_META = {
   'monitoramentoCusto': {group:'mon', label:'Custo de Free Time'},
 };
 try{ if(typeof state!=='undefined' && localStorage.getItem('comexta:sideCollapsed')==='1') state.sideCollapsed = true; }catch(e){}
-state.estoque = []; state.estoqueUI = null; state.estoquePergunta = null; state.vinculo = null; state.trk = { q:'' }; state.currentEstoqueId = null;
+state.cadBloqueio = null; state.cadSync = null; state.estoque = []; state.estoqueUI = null; state.estoquePergunta = null; state.vinculo = null; state.trk = { q:'' }; state.currentEstoqueId = null;
 state.vendasCot = []; state.vendasPed = []; state.vendaForm = null; state.vendaUI = {}; state.currentVendaCotId = null; state.currentVendaPedId = null;
 state.monitoramento = []; state.monFiltro = { texto:'', sit:'' }; state.finFiltro = { busca:'', situacao:'', de:'', ate:'' }; state.sairCotacao = null; state.sairSemConfirmar = false; state.prodFiltro = { busca:'', situacao:'', de:'', ate:'' }; state.prodTemplateAberto = false; state.prodTemplateSel = null; state.finSel = {}; state.finEdit = null; state.finMassa = false; state.procFoco = null; state.procModal = null; state.monRastreando = {}; state.monLote = null; state.monDiag = null; state.monTemplateAberto = false; state.monTemplateAba = 'card'; state.monTemplateSel = null; state.monFoco = null;
 state.dash = { cot:{gran:'mes',ano:0,mes:0,comp:[]}, proc:{gran:'mes',ano:0,mes:0,comp:[]}, mon:{gran:'mes',ano:0,mes:0,comp:[],medida:'qtd'}, fin:{gran:'mes',ano:0,mes:0,comp:[],visao:'total'}, vcot:{gran:'mes',ano:0,mes:0,comp:[]}, vped:{gran:'mes',ano:0,mes:0,comp:[]} };
@@ -8263,7 +8614,8 @@ function viewFor(route){
     default: return renderHome();
   }
 }
-function renderApp(){
+function renderApp(){ renderAppBase(); hidratarAnexos(); }
+function renderAppBase(){
   const app = document.getElementById('app');
   if(perfilIncompleto()){ app.innerHTML = renderCompletarPerfil(); return; }
   // Telas de lista (e o formulário de cadastro) usam toda a largura disponível; as demais mantêm a coluna central
@@ -8282,7 +8634,7 @@ function renderApp(){
   </div>` : '';
   const classesLayout = `layout ${state.sideCollapsed ? 'side-collapsed' : ''} ${state.sideMobile ? 'side-open' : ''}`;
   app.innerHTML = `<div class="${classesLayout}">${sideNavHtml()}<div class="side-backdrop" data-action="toggle-sidebar"></div>
-    <div class="content">${topbarHtml()}<div class="shell"><div class="main ${wide}">${crumbs}${viewFor(state.route)}</div></div></div></div>` + lightbox + lightbox3d + relEscolhaHtml() + confirmarSaidaCotacaoHtml() + estoquePerguntaHtml() + vinculoHtml();
+    <div class="content">${topbarHtml()}<div class="shell"><div class="main ${wide}">${crumbs}${viewFor(state.route)}</div></div></div></div>` + lightbox + lightbox3d + relEscolhaHtml() + confirmarSaidaCotacaoHtml() + estoquePerguntaHtml() + vinculoHtml() + cadBloqueioHtml() + cadSyncHtml();
   if(state.route==='dados') patchComputedDados();
   if(state.route==='dadosFormal') patchComputedDadosFormal();
   if(state.route==='simCarga') patchComputedSimCarga();
@@ -8394,7 +8746,7 @@ function renderDados(){
       </div>
       <div class="btn-row" style="margin-top:14px;">
         <button class="btn btn-ghost btn-sm" data-action="add-produto" ${d.produtos.length>=MAX_PRODUTOS?'disabled':''}>${ICONS.plus} Adicionar Produto</button>
-        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length}/${MAX_PRODUTOS} linhas</span>
+        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length} linha${d.produtos.length===1?'':'s'}</span>
       </div>
     </div>
 
@@ -8688,7 +9040,7 @@ function renderDadosFormal(){
       </div>
       <div class="btn-row" style="margin-top:14px;">
         <button class="btn btn-ghost btn-sm" data-action="add-produto-formal" ${d.produtos.length>=MAX_PRODUTOS?'disabled':''}>${ICONS.plus} Adicionar Produto</button>
-        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length}/${MAX_PRODUTOS} linhas</span>
+        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length} linha${d.produtos.length===1?'':'s'}</span>
       </div>
     </div>
 
@@ -8885,12 +9237,12 @@ const PROC_AC_TIPOS = ['proc-fornecedor', 'proc-produto', 'proc-prestador', 'pro
 // Opções do cadastro a partir das 3 primeiras letras e/ou números (nome, razão social, CNPJ/CPF, SKU, NCM, código de barras)
 function acEmpresas(tipos, q){
   const dig = acNum(q), lista = tipos ? empresasDoTipo(...tipos) : (state.clientes||[]);
-  return lista.filter(e=>[nomeEmpresaCad(e), e.razaoSocial, e.nomeFantasia].filter(Boolean).join(' ').toLowerCase().includes(q) || (dig.length>=3 && acNum(e.cnpjCpf).includes(dig)))
+  return lista.filter(e=>ativoCad(e) && [nomeEmpresaCad(e), e.razaoSocial, e.nomeFantasia].filter(Boolean).join(' ').toLowerCase().includes(q) || (dig.length>=3 && acNum(e.cnpjCpf).includes(dig)))
     .slice(0, 8).map(e=>({ label:nomeEmpresaCad(e) || '(sem nome)', sub:[e.cnpjCpf, e.razaoSocial && e.razaoSocial!==e.nomeFantasia ? e.razaoSocial : ''].filter(Boolean).join(' · '), data:e }));
 }
 function acProdutos(q){
   const dig = acNum(q);
-  return (state.produtos||[]).filter(p=>[p.nome, p.codigoInterno, p.ncm, p.codigoBarrasGtin, p.descricao].filter(Boolean).join(' ').toLowerCase().includes(q) || (dig.length>=3 && [p.ncm, p.codigoBarrasGtin].some(x=>acNum(x).includes(dig))))
+  return (state.produtos||[]).filter(p=>ativoCad(p) && [p.nome, p.codigoInterno, p.ncm, p.codigoBarrasGtin, p.descricao].filter(Boolean).join(' ').toLowerCase().includes(q) || (dig.length>=3 && [p.ncm, p.codigoBarrasGtin].some(x=>acNum(x).includes(dig))))
     .slice(0, 8).map(p=>({ label:p.nome || '(sem nome)', sub:[p.codigoInterno, p.ncm].filter(Boolean).join(' · '), data:p }));
 }
 function acSearch(type, query){
@@ -8899,7 +9251,7 @@ function acSearch(type, query){
   if(type==='cliente' || type==='venda-cliente') return acEmpresas(['cliente'], q);
   if(type==='clienteCnpj'){
     const qDigits = acNum(q); if(qDigits.length<3) return [];
-    return empresasDoTipo('cliente').filter(c=>acNum(c.cnpjCpf).includes(qDigits)).slice(0,6).map(c=>({ label:c.cnpjCpf, sub:c.nomeFantasia||c.razaoSocial||'', data:c }));
+    return empresasDoTipo('cliente').filter(c=>ativoCad(c) && acNum(c.cnpjCpf).includes(qDigits)).slice(0,6).map(c=>({ label:c.cnpjCpf, sub:c.nomeFantasia||c.razaoSocial||'', data:c }));
   }
   if(type==='fornecedor' || type==='proc-fornecedor' || type==='cad-fornecedor') return acEmpresas(['fornecedor', 'fabricante'], q);
   if(PROC_EMPRESA_CAMPOS[type]) return acEmpresas([PROC_EMPRESA_CAMPOS[type].tipo], q);
@@ -10748,7 +11100,7 @@ function renderCadastroSimples(tipo){
   <div class="page-title">Cadastro — ${cfg.titulo}</div>
   <div class="page-sub">Base usada para preencher rapidamente fornecedores e produtos na aba Dados.</div>
   <hr class="hairline">
-  ${!state.cadFormOpen ? `<div class="btn-row" style="margin-bottom:18px;"><button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${cfg.singular}</button></div>` : ''}
+  ${!state.cadFormOpen ? `<div class="btn-row" style="margin-bottom:18px;">${cadSyncBotaoHtml()}<button class="btn btn-primary" data-action="cad-open-form:${tipo}">${ICONS.plus} Novo ${cfg.singular}</button></div>` : ''}
   ${formHtml}
   ${itemsHtml}
   `;
@@ -11259,7 +11611,7 @@ function renderAnexosBlock(d, suffix){
     ${anexos.map((a,idx)=>`
       <div class="cad-item">
         <div class="cad-avatar" style="overflow:hidden; padding:0;">
-          ${a.tipo && a.tipo.startsWith('image/') ? `<img src="${a.dataUri}" alt="" style="width:100%;height:100%;object-fit:cover;">` : ICONS.file}
+          ${a.tipo && a.tipo.startsWith('image/') ? (a.dataUri ? `<img src="${a.dataUri}" alt="" style="width:100%;height:100%;object-fit:cover;">` : `<img data-anx="${esc(a.id)}" alt="" style="width:100%;height:100%;object-fit:cover;">`) : ICONS.file}
         </div>
         <div class="ci-main">
           <div class="ci-name"><span class="badge badge-navy" style="margin-right:6px;">${idx+1}</span>${esc(a.nome)}</div>
@@ -11275,7 +11627,7 @@ function renderAnexosBlock(d, suffix){
   <label id="anexo-dropzone${sfx}" for="anexo-file-input${sfx}" class="doc-dropzone file-dropzone">
     ${ICONS.upload}
     <div><b>Clique para selecionar</b> ou arraste imagens e arquivos aqui</div>
-    <span class="hint">Até 3MB por arquivo · a ordem de adição é a ordem no PDF</span>
+    <span class="hint">Sem limite de tamanho · a ordem de adição é a ordem no PDF</span>
     <input type="file" id="anexo-file-input${sfx}" multiple style="display:none;">
   </label>`;
 }
@@ -11955,7 +12307,7 @@ async function appendAnexosToPdf(doc, anexos){
   for(const anexo of anexos){
     try{
       if(anexo.tipo && anexo.tipo.startsWith('image/')){
-        const pngDataUri = await imageToPngDataUri(anexo.dataUri);
+        const pngDataUri = await imageToPngDataUri(await anexoUri(anexo));
         const pngBytes = dataUriToUint8Array(pngDataUri);
         const img = await merged.embedPng(pngBytes);
         const page = merged.addPage([PW, PH]);
@@ -11965,7 +12317,7 @@ async function appendAnexosToPdf(doc, anexos){
         const w = img.width*scale, h = img.height*scale;
         page.drawImage(img, {x:(PW-w)/2, y:(PH-h)/2-10, width:w, height:h});
       } else if(anexo.tipo==='application/pdf'){
-        const subBytes = dataUriToUint8Array(anexo.dataUri);
+        const subBytes = dataUriToUint8Array(await anexoUri(anexo));
         const subDoc = await PDFDocument.load(subBytes, {ignoreEncryption:true});
         const copied = await merged.copyPages(subDoc, subDoc.getPageIndices());
         copied.forEach(p=>merged.addPage(p));
@@ -11986,7 +12338,7 @@ async function baixarAnexo(anexos, id){
   const a = (anexos||[]).find(x=>x.id===id);
   if(!a) return;
   try{
-    const res = await fetch(a.dataUri);
+    const res = await fetch(await anexoUri(a));
     const blob = await res.blob();
     await saveArtifactFile(a.nome, blob);
   }catch(err){
@@ -12485,6 +12837,11 @@ async function cadSave(tipo){
   renderApp();
 }
 async function cadDelete(tipo,id){
+  const item0 = (state[CAD_CONFIG[tipo].stateKey]||[]).find(x=>x.id===id);
+  if(item0){   // vinculado a processo, cotação ou pedido: não exclui, só inativa (janela informativa)
+    const vinc = cadVinculos(tipo, item0);
+    if(vinc.total){ state.pendingDelete = null; state.cadBloqueio = { tipo, id, nome:(CAD_CONFIG[tipo].richKind==='produto' ? item0.nome : nomeEmpresaCad(item0)) || '(sem nome)', vinc, ativo:ativoCad(item0) }; renderApp(); return; }
+  }
   if(!requestDelete('cad-'+tipo, id)) return;
   const cfg = CAD_CONFIG[tipo];
   state[cfg.stateKey] = state[cfg.stateKey].filter(x=>x.id!==id);
@@ -12642,11 +12999,11 @@ async function handleAnexoFilesSelected(fileList){
   let currentTotal = sum(state.dados.anexos.map(a=>a.tamanho));
   let added = 0;
   for(const f of files){
-    if(f.size > MAX_DOC_FILE_BYTES){ toast(`"${f.name}" excede 3MB e não foi anexado.`); continue; }
-    if(currentTotal + f.size > MAX_DOC_TOTAL_BYTES){ toast('Limite de anexos atingido para esta cotação (~4,5MB no total).'); break; }
     try{
       const dataUri = await fileToDataUri(f);
-      state.dados.anexos.push({ id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() });
+      const novo = { id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() };
+      try{ await enviarAnexo(novo); }catch(e){ console.error('envio do anexo', e); toast('Anexo guardado só neste computador por enquanto; será enviado ao salvar.'); }
+      state.dados.anexos.push(novo);
       currentTotal += f.size; added++;
     }catch(err){ console.error('Falha ao ler arquivo', f.name, err); toast(`Não foi possível anexar "${f.name}".`); }
   }
@@ -12665,11 +13022,11 @@ async function handleAnexoFilesSelectedFormal(fileList){
   let currentTotal = sum(state.dadosFormal.anexos.map(a=>a.tamanho));
   let added = 0;
   for(const f of files){
-    if(f.size > MAX_DOC_FILE_BYTES){ toast(`"${f.name}" excede 3MB e não foi anexado.`); continue; }
-    if(currentTotal + f.size > MAX_DOC_TOTAL_BYTES){ toast('Limite de anexos atingido para esta cotação (~4,5MB no total).'); break; }
     try{
       const dataUri = await fileToDataUri(f);
-      state.dadosFormal.anexos.push({ id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() });
+      const novo = { id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() };
+      try{ await enviarAnexo(novo); }catch(e){ console.error('envio do anexo', e); toast('Anexo guardado só neste computador por enquanto; será enviado ao salvar.'); }
+      state.dadosFormal.anexos.push(novo);
       currentTotal += f.size; added++;
     }catch(err){ console.error('Falha ao ler arquivo', f.name, err); toast(`Não foi possível anexar "${f.name}".`); }
   }
@@ -12701,6 +13058,8 @@ function onAppClick(e){
   if(cmd.startsWith('fin-') && acaoFin(cmd, a1)) return;
   if(cmd.startsWith('prod-') && acaoProd(cmd, a1, a2)) return;
   if(cmd.startsWith('venda-')){ acaoVenda(cmd, a1, a2, action); return; }
+  if(cmd.startsWith('cad-bloq-')){ acaoCadBloqueio(cmd); return; }
+  if(cmd.startsWith('cad-sync-')){ acaoCadSync(cmd, a1); return; }
   if(cmd.startsWith('est-perg-')){ acaoEstoquePergunta(cmd); return; }
   if(cmd.startsWith('est-') && acaoEstoque(cmd, a1, a2)) return;
   if(cmd.startsWith('trk-') && acaoTracking(cmd, a1)) return;
@@ -13124,7 +13483,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.47 · cópias locais sobem ao servidor · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.54 · anexos e produtos sem limite, gravação segura · build 15/10/2026</span></div>
   `;
 }
 
