@@ -1096,6 +1096,35 @@ async function storeGet(key){ return (await storeGetMany([key]))[key]; }
 
 // Mescla de listas de itens com "id": parte do que está no servidor agora e aplica o que este
 // usuário mudou em relação à base (itens novos, alterados e excluídos).
+// Mescla de 3 vias (base = como estava quando a pessoa abriu; local = o que ela alterou; remoto = o que está salvo agora).
+// Só aplica o que a pessoa realmente mudou; o que os outros lançaram é preservado (ex.: linhas de custo).
+const _eq = (a,b) => JSON.stringify(a)===JSON.stringify(b);
+const _comIds = a => Array.isArray(a) && a.length>0 && a.every(x=>x && typeof x==='object' && !Array.isArray(x) && x.id!=null);
+function mesclarListaPorId(b, l, r){
+  const mp = a => new Map((a||[]).map(x=>[String(x.id), x]));
+  const B = mp(b), L = mp(l), R = mp(r), out = [];
+  for(const x of r){
+    const id = String(x.id);
+    if(B.has(id) && !L.has(id)) continue;   // apagado por quem salvou agora: vale a última ação
+    out.push(L.has(id) && B.has(id) ? merge3(B.get(id), L.get(id), x) : x);
+  }
+  for(const x of l){ const id = String(x.id); if(!R.has(id) && !B.has(id)) out.push(x); }   // novos deste usuário
+  return out;
+}
+function merge3(b, l, r){
+  if(_eq(l, b)) return r;
+  if(_eq(r, b) || _eq(l, r)) return l;
+  if(Array.isArray(l) && Array.isArray(r) && Array.isArray(b||[]) && (_comIds(l) || l.length===0) && (_comIds(r) || r.length===0) && (b==null || _comIds(b) || b.length===0)) return mesclarListaPorId(b||[], l, r);
+  if(l && r && typeof l==='object' && typeof r==='object' && !Array.isArray(l) && !Array.isArray(r)){
+    const bb = (b && typeof b==='object' && !Array.isArray(b)) ? b : {}, out = {};
+    for(const k of new Set([...Object.keys(r), ...Object.keys(l)])){
+      const v = merge3(bb[k], l[k], r[k]);
+      if(v!==undefined) out[k] = v;
+    }
+    return out;
+  }
+  return l;   // mesmo campo alterado pelos dois: vale a alteração desta pessoa
+}
 function mesclarListas(key, base, local, remoto){
   const temIds = a => Array.isArray(a) && a.every(x=>x && x.id!=null);
   if(!temIds(local) || !temIds(remoto) || (base!=null && !temIds(base))) return { valor: local, renumerados: [] };
@@ -1110,7 +1139,7 @@ function mesclarListas(key, base, local, remoto){
     return !(B.has(id) && !L.has(id)); // excluído por este usuário
   }).map(x=>{
     const id = String(x.id), meu = L.get(id), b = B.get(id);
-    return (meu && b && !igual(meu, b)) ? meu : x; // alterado por este usuário
+    return (meu && b && !igual(meu, b)) ? (igual(x, b) ? meu : merge3(b, meu, x)) : x; // alterado por este usuário (mescla campo a campo)
   });
   for(const item of local){
     const id = String(item.id);
@@ -1139,18 +1168,77 @@ function aplicarNoEstado(key, valor){
   if(key==='cotacoesFormal:index') recalcularResumosFormaisSalvos();
 }
 
+
+/* ---- Anexos das cotações: ficam em tabela própria (em partes), sem limite de tamanho; a cotação guarda só a referência ---- */
+const TAM_PARTE_ANEXO = 1500000, cacheAnexos = new Map();
+async function enviarAnexo(a){
+  if(!a || !a.dataUri || !String(a.dataUri).startsWith('data:')) return true;
+  const uri = a.dataUri, n = Math.ceil(uri.length / TAM_PARTE_ANEXO);
+  for(let i=0; i<n; i++){
+    const { error } = await sb.from('anexos_partes').upsert({ anexo_id:a.id, parte:i, conteudo:uri.slice(i*TAM_PARTE_ANEXO, (i+1)*TAM_PARTE_ANEXO) }, { onConflict:'empresa_id,anexo_id,parte' });
+    if(error) throw error;
+  }
+  const { count, error: e2 } = await sb.from('anexos_partes').select('parte', { count:'exact', head:true }).eq('anexo_id', a.id);
+  if(e2 || count!==n) throw new Error('Anexo ' + a.nome + ' não foi gravado por inteiro.');
+  cacheAnexos.set(a.id, uri); a.remoto = true; a.partes = n; delete a.dataUri;
+  return true;
+}
+async function anexoUri(a){
+  if(!a) return '';
+  if(a.dataUri) return a.dataUri;
+  if(cacheAnexos.has(a.id)) return cacheAnexos.get(a.id);
+  const { data, error } = await sb.from('anexos_partes').select('parte, conteudo').eq('anexo_id', a.id).order('parte');
+  if(error || !data || !data.length) throw (error || new Error('Anexo não encontrado'));
+  const uri = data.map(x=>x.conteudo).join(''); cacheAnexos.set(a.id, uri); return uri;
+}
+async function externalizarAnexosDaLista(key){
+  if(key!=='cotacoes:index' && key!=='cotacoesFormal:index') return 0;
+  let n = 0;
+  for(const item of (state[ESTADO_DA_CHAVE[key]]||[])) for(const a of ((item.dados||{}).anexos||[])) if(a.dataUri){ await enviarAnexo(a); n++; }
+  return n;
+}
+async function hidratarAnexos(){
+  const els = document.querySelectorAll('[data-anx]:not([data-anx-ok])');
+  for(const el of els){
+    el.setAttribute('data-anx-ok', '1');
+    try{ const uri = await anexoUri({ id: el.getAttribute('data-anx') }); if(el.tagName==='IMG') el.src = uri; }catch(e){ console.error('anexo', e); }
+  }
+}
+// Anexos antigos (dentro da lista) são movidos uma vez para a tabela própria; a lista fica leve.
+function migrarAnexosAntigos(){
+  setTimeout(async ()=>{
+    try{
+      for(const k of ['cotacoes:index', 'cotacoesFormal:index']){
+        if(!podeVerChave(k) || !(pode('cotacoes','criar') || pode('cotacoes','editar'))) continue;
+        const tem = (state[ESTADO_DA_CHAVE[k]]||[]).some(it=>((it.dados||{}).anexos||[]).some(a=>a.dataUri));
+        if(tem){ const ok = await gravarNoServidor(k); if(ok) toast('Anexos das cotações movidos para o armazenamento de arquivos.', 'ok'); }
+      }
+    }catch(e){ console.error('migração de anexos', e); }
+  }, 4000);
+}
+
 function gravarNoServidor(key){
   gravacoesPendentes++;
   const tarefa = (filasGravacao[key] || Promise.resolve()).then(async ()=>{
     try{
+      await externalizarAnexosDaLista(key);   // anexos grandes vão para a tabela própria antes de gravar a lista
       // Usa o valor mais recente do estado no momento em que chega a vez desta gravação.
       let valor = JSON.parse(JSON.stringify(state[ESTADO_DA_CHAVE[key]] ?? null));
       let mesclou = false;
+      const bAnt = bases[key];
+      if(Array.isArray(bAnt) && Array.isArray(valor) && bAnt.length>=5 && _comIds(bAnt)){
+        const ids = new Set(valor.map(x=>x && String(x.id))), sumiram = bAnt.filter(x=>!ids.has(String(x.id))).length;
+        if(sumiram>=5 && sumiram>bAnt.length/2){
+          console.error('gravação bloqueada: a lista perderia', sumiram, 'de', bAnt.length, 'itens', key);
+          toast('Gravação bloqueada: esta alteração apagaria ' + sumiram + ' registros de uma vez. Recarregue a página.');
+          return false;
+        }
+      }
       for(let tentativa=0; tentativa<5; tentativa++){
         const { data: nova, error } = await sb.rpc('salvar_dado', { p_chave:key, p_valor:valor, p_versao:versoes[key]||0 });
         if(erroDeSessao(error)){ sessaoExpirada(); return false; }
         if(error){
-          console.error('storage set failed', key, error);
+          console.error('storage set failed', key, error, 'tamanho(MB)=', (JSON.stringify(valor).length/1048576).toFixed(2));
           toast(/sem_permissao/.test(error.message) ? 'Você não tem permissão para salvar nesta área.'
             : /too large|payload|413/i.test(error.message||'') ? 'Os dados ficaram grandes demais para salvar. Remova anexos ou fotos muito pesados.'
             : 'Não foi possível salvar no servidor. Tente novamente.');
@@ -1186,9 +1274,30 @@ function gravarNoServidor(key){
       return false;
     }finally{ gravacoesPendentes--; }
   });
-  filasGravacao[key] = tarefa;
-  return tarefa;
+  const final = tarefa.then(ok=>{
+    if(ok){ sujas.delete(key); try{ localStorage.removeItem(chaveLocal('naosalvo:' + key)); }catch(e){} }
+    else{
+      sujas.add(key);   // fica marcada: não será perdida nem substituída por uma atualização da equipe
+      try{ localStorage.setItem(chaveLocal('naosalvo:' + key), JSON.stringify(state[ESTADO_DA_CHAVE[key]])); }catch(e){}
+    }
+    atualizarFaixaNaoSalvo(); return ok;
+  });
+  filasGravacao[key] = final;
+  return final;
 }
+// Alterações que o servidor recusou (ou que falharam por conexão) ficam marcadas e são reenviadas; nunca somem em silêncio.
+const sujas = new Set();
+function atualizarFaixaNaoSalvo(){
+  let f = document.getElementById('faixa-nao-salvo');
+  if(!sujas.size){ if(f) f.remove(); return; }
+  if(!f){ f = document.createElement('div'); f.id = 'faixa-nao-salvo';
+    f.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b42318;color:#fff;padding:10px 16px;font:600 14px system-ui;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;';
+    document.body.appendChild(f); }
+  f.innerHTML = '<span>ATENÇÃO: há alterações que NÃO foram salvas no servidor. Não feche esta página.</span><button style="padding:4px 12px;border-radius:6px;border:0;font-weight:700;cursor:pointer;">Tentar salvar de novo</button>';
+  f.querySelector('button').onclick = reenviarNaoSalvas;
+}
+async function reenviarNaoSalvas(){ for(const k of [...sujas]){ try{ await gravarNoServidor(k); }catch(e){} } }
+setInterval(()=>{ if(sujas.size && gravacoesPendentes===0) reenviarNaoSalvas(); }, 30000);
 async function storeSet(key, value){
   if(CHAVE_LOCAL.test(key)){
     try{ localStorage.setItem(chaveLocal(key), JSON.stringify(value)); return true; }
@@ -1211,7 +1320,7 @@ async function storeDelete(key){
   return storeSet(key, state[ESTADO_DA_CHAVE[key]]);
 }
 window.addEventListener('beforeunload', (e)=>{
-  if(gravacoesPendentes>0){ e.preventDefault(); e.returnValue = ''; }
+  if(gravacoesPendentes>0 || sujas.size){ e.preventDefault(); e.returnValue = ''; }
 });
 
 // Traz alterações feitas por outras pessoas da equipe (ao voltar para a aba e a cada 90 s).
@@ -1225,7 +1334,14 @@ async function atualizarDaEquipe(){
   if(!mudaram.length) return;
   const { data: linhas, error: e2 } = await sb.from('dados_empresa').select('chave, valor, versao').in('chave', mudaram);
   if(e2 || !linhas || gravacoesPendentes>0) return;
-  linhas.forEach(l=>{ versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, l.valor); });
+  const reenviar = [];
+  linhas.forEach(l=>{
+    if(sujas.has(l.chave)){   // há alterações locais não salvas: mescla com o servidor em vez de substituir
+      const loc = state[ESTADO_DA_CHAVE[l.chave]], m = mesclarListas(l.chave, bases[l.chave], loc, l.valor);
+      versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, m.valor); reenviar.push(l.chave);
+    }else{ versoes[l.chave] = l.versao; bases[l.chave] = copia(l.valor); aplicarNoEstado(l.chave, l.valor); }
+  });
+  reenviar.forEach(k=>gravarNoServidor(k));
   // Não redesenha com um formulário de cadastro aberto, para não atrapalhar quem está digitando.
   if(!state.cadFormOpen) renderApp();
 }
@@ -2458,7 +2574,7 @@ function totaisProcesso(proc){
 }
 
 function podeSalvarProcesso(){ return state.currentProcessoId ? pode('processos','editar') : pode('processos','criar'); }
-const saveDraftProcesso = debounce(()=>{ if(state.procDraft) storeSet('processo:draft', { draft: state.procDraft, id: state.currentProcessoId, aba: state.procTab }); }, 500);
+const saveDraftProcesso = debounce(()=>{ if(state.procDraft) storeSet('processo:draft', { draft: state.procDraft, base: procBase, id: state.currentProcessoId, aba: state.procTab }); }, 500);
 
 // --------- Lista, cards e Template ---------
 // Catálogo de tudo o que pode aparecer na lista ou nos cards: todos os campos das janelas do processo,
@@ -4450,6 +4566,7 @@ async function cadastrarEstoqueDoProcesso(procId){
 }
 // Listas que só existiam neste navegador (o banco ainda não aceitava a chave) sobem sozinhas para o servidor
 function enviarCopiasLocaisAoServidor(v){
+  return;   // v2.52: desligado — nada é gravado sozinho ao abrir o site
   setTimeout(async ()=>{
     const grava = k => { try{ return podeVerChave(k) && (pode(SECAO_DA_CHAVE[k], 'criar') || pode(SECAO_DA_CHAVE[k], 'editar')); }catch(e){ return false; } };
     try{
@@ -4462,6 +4579,7 @@ function enviarCopiasLocaisAoServidor(v){
 }
 // Depois de carregar: troca nomes antigos deixados no cadastro e renova os documentos com o que mudou nos cadastros
 function agendarAtualizacaoDosCadastros(){
+  return;   // v2.52: desligado — a atualização dos documentos só roda pelo botão do administrador
   setTimeout(async ()=>{ try{ if(!podeAtualizarCadastros()) return; await reconciliarCadastros(); await atualizarCadastrosAlterados(); }catch(e){ console.error('atualização dos cadastros', e); } }, 5000);
 }
 /* --- catálogo, lista, cards e template --- */
@@ -5793,6 +5911,7 @@ function onProcessoInput(el, evento){
 
 function novoNumeroProcesso(){ return (state.processosIndex||[]).reduce((m,p)=>Math.max(m, p.seq||0), 0) + 1; }
 
+let procBase = null;   // cópia do processo como estava ao abrir (base da mescla)
 async function salvarProcesso(){
   const p = state.procDraft;
   sincronizarContainersProc(p);
@@ -5808,6 +5927,10 @@ async function salvarProcesso(){
   const copia = JSON.parse(JSON.stringify(p));
   if(state.currentProcessoId){
     const i = state.processosIndex.findIndex(x=>x.id===state.currentProcessoId);
+    if(i>=0 && procBase && procBase.id===state.currentProcessoId){   // preserva o que outras pessoas lançaram desde que este processo foi aberto
+      const atual = state.processosIndex[i];
+      if(!_eq(atual, procBase)){ const m = merge3(procBase, copia, atual); Object.keys(copia).forEach(k=>delete copia[k]); Object.assign(copia, m); }
+    }
     if(i<0){ toast('Este processo foi excluído por outra pessoa. Ele será salvo como novo.'); state.currentProcessoId = null; return salvarProcesso(); }
     copia.id = state.currentProcessoId; copia.seq = state.processosIndex[i].seq; copia.criadoEm = state.processosIndex[i].criadoEm;
     copia.atualizadoEm = agora; copia.atualizadoPor = usuarioAtual.nome || usuarioAtual.email;
@@ -5823,7 +5946,7 @@ async function salvarProcesso(){
   if(!ok) return;
   // O número pode ter mudado na mescla (outra pessoa salvou o mesmo número ao mesmo tempo).
   const salvo = state.processosIndex.find(x=>x.id===state.currentProcessoId);
-  if(salvo){ state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(salvo))); }
+  if(salvo){ state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(salvo))); procBase = JSON.parse(JSON.stringify(salvo)); }
   saveDraftProcesso();
   toast('Processo ' + state.currentProcessoId + ' salvo.', 'ok');
   if(salvo && statusProc(salvo)==='finalizado' && salvo.cadastrarEstoque==='sim'){   // escolheu "Sim" na pergunta ao finalizar
@@ -5858,7 +5981,7 @@ function procAplicarFoco(){
 function abrirProcesso(id){
   const p = (state.processosIndex||[]).find(x=>x.id===id);
   if(!p) return toast('Processo não encontrado.');
-  state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(p)));
+  state.procDraft = normalizarProcesso(JSON.parse(JSON.stringify(p))); procBase = JSON.parse(JSON.stringify(p));
   state.currentProcessoId = id;
   state.procTab = 'cliente';
   saveDraftProcesso();
@@ -6766,7 +6889,7 @@ const ESTADOS = [
   {uf:'SP',aliq:0.18},{uf:'SE',aliq:0.18},{uf:'TO',aliq:0.18},
 ];
 const LIMITE_SIMPLIFICADA_USD = 3000;
-const MAX_PRODUTOS = 20;
+const MAX_PRODUTOS = Infinity;   // sem limite de produtos por cotação
 
 /* --------------------------- Catálogo de Containers -------------------------- */
 // Dimensões internas em cm, pesos em kg. Fonte: especificação padrão pier2pier.com
@@ -7359,9 +7482,13 @@ async function loadInitialData(){
   state.estoque = v['estoque:list'] || lerCopiaLocalEstoque() || [];
   enviarCopiasLocaisAoServidor(v);
   agendarAtualizacaoDosCadastros();
+  migrarAnexosAntigos();
   if(v['processo:draft'] && v['processo:draft'].draft){
     state.procDraft = normalizarProcesso(v['processo:draft'].draft);
     state.currentProcessoId = v['processo:draft'].id || null;
+    { const rd = v['processo:draft'], noServ = (state.processosIndex||[]).find(x=>x.id===rd.id);
+      if(noServ && rd.base && !_eq(noServ, rd.base)){ state.procDraft = normalizarProcesso(merge3(rd.base, rd.draft, noServ)); }   // rascunho antigo + o que mudou no servidor
+      procBase = noServ ? JSON.parse(JSON.stringify(noServ)) : null; }
     state.procTab = v['processo:draft'].aba || 'cliente';
   }
   await importarDadosAntigos(v);
@@ -8487,7 +8614,8 @@ function viewFor(route){
     default: return renderHome();
   }
 }
-function renderApp(){
+function renderApp(){ renderAppBase(); hidratarAnexos(); }
+function renderAppBase(){
   const app = document.getElementById('app');
   if(perfilIncompleto()){ app.innerHTML = renderCompletarPerfil(); return; }
   // Telas de lista (e o formulário de cadastro) usam toda a largura disponível; as demais mantêm a coluna central
@@ -8618,7 +8746,7 @@ function renderDados(){
       </div>
       <div class="btn-row" style="margin-top:14px;">
         <button class="btn btn-ghost btn-sm" data-action="add-produto" ${d.produtos.length>=MAX_PRODUTOS?'disabled':''}>${ICONS.plus} Adicionar Produto</button>
-        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length}/${MAX_PRODUTOS} linhas</span>
+        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length} linha${d.produtos.length===1?'':'s'}</span>
       </div>
     </div>
 
@@ -8912,7 +9040,7 @@ function renderDadosFormal(){
       </div>
       <div class="btn-row" style="margin-top:14px;">
         <button class="btn btn-ghost btn-sm" data-action="add-produto-formal" ${d.produtos.length>=MAX_PRODUTOS?'disabled':''}>${ICONS.plus} Adicionar Produto</button>
-        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length}/${MAX_PRODUTOS} linhas</span>
+        <span class="hint" style="color:var(--ink-soft); font-size:12px;">${d.produtos.length} linha${d.produtos.length===1?'':'s'}</span>
       </div>
     </div>
 
@@ -11483,7 +11611,7 @@ function renderAnexosBlock(d, suffix){
     ${anexos.map((a,idx)=>`
       <div class="cad-item">
         <div class="cad-avatar" style="overflow:hidden; padding:0;">
-          ${a.tipo && a.tipo.startsWith('image/') ? `<img src="${a.dataUri}" alt="" style="width:100%;height:100%;object-fit:cover;">` : ICONS.file}
+          ${a.tipo && a.tipo.startsWith('image/') ? (a.dataUri ? `<img src="${a.dataUri}" alt="" style="width:100%;height:100%;object-fit:cover;">` : `<img data-anx="${esc(a.id)}" alt="" style="width:100%;height:100%;object-fit:cover;">`) : ICONS.file}
         </div>
         <div class="ci-main">
           <div class="ci-name"><span class="badge badge-navy" style="margin-right:6px;">${idx+1}</span>${esc(a.nome)}</div>
@@ -11499,7 +11627,7 @@ function renderAnexosBlock(d, suffix){
   <label id="anexo-dropzone${sfx}" for="anexo-file-input${sfx}" class="doc-dropzone file-dropzone">
     ${ICONS.upload}
     <div><b>Clique para selecionar</b> ou arraste imagens e arquivos aqui</div>
-    <span class="hint">Até 3MB por arquivo · a ordem de adição é a ordem no PDF</span>
+    <span class="hint">Sem limite de tamanho · a ordem de adição é a ordem no PDF</span>
     <input type="file" id="anexo-file-input${sfx}" multiple style="display:none;">
   </label>`;
 }
@@ -12179,7 +12307,7 @@ async function appendAnexosToPdf(doc, anexos){
   for(const anexo of anexos){
     try{
       if(anexo.tipo && anexo.tipo.startsWith('image/')){
-        const pngDataUri = await imageToPngDataUri(anexo.dataUri);
+        const pngDataUri = await imageToPngDataUri(await anexoUri(anexo));
         const pngBytes = dataUriToUint8Array(pngDataUri);
         const img = await merged.embedPng(pngBytes);
         const page = merged.addPage([PW, PH]);
@@ -12189,7 +12317,7 @@ async function appendAnexosToPdf(doc, anexos){
         const w = img.width*scale, h = img.height*scale;
         page.drawImage(img, {x:(PW-w)/2, y:(PH-h)/2-10, width:w, height:h});
       } else if(anexo.tipo==='application/pdf'){
-        const subBytes = dataUriToUint8Array(anexo.dataUri);
+        const subBytes = dataUriToUint8Array(await anexoUri(anexo));
         const subDoc = await PDFDocument.load(subBytes, {ignoreEncryption:true});
         const copied = await merged.copyPages(subDoc, subDoc.getPageIndices());
         copied.forEach(p=>merged.addPage(p));
@@ -12210,7 +12338,7 @@ async function baixarAnexo(anexos, id){
   const a = (anexos||[]).find(x=>x.id===id);
   if(!a) return;
   try{
-    const res = await fetch(a.dataUri);
+    const res = await fetch(await anexoUri(a));
     const blob = await res.blob();
     await saveArtifactFile(a.nome, blob);
   }catch(err){
@@ -12871,11 +12999,11 @@ async function handleAnexoFilesSelected(fileList){
   let currentTotal = sum(state.dados.anexos.map(a=>a.tamanho));
   let added = 0;
   for(const f of files){
-    if(f.size > MAX_DOC_FILE_BYTES){ toast(`"${f.name}" excede 3MB e não foi anexado.`); continue; }
-    if(currentTotal + f.size > MAX_DOC_TOTAL_BYTES){ toast('Limite de anexos atingido para esta cotação (~4,5MB no total).'); break; }
     try{
       const dataUri = await fileToDataUri(f);
-      state.dados.anexos.push({ id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() });
+      const novo = { id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() };
+      try{ await enviarAnexo(novo); }catch(e){ console.error('envio do anexo', e); toast('Anexo guardado só neste computador por enquanto; será enviado ao salvar.'); }
+      state.dados.anexos.push(novo);
       currentTotal += f.size; added++;
     }catch(err){ console.error('Falha ao ler arquivo', f.name, err); toast(`Não foi possível anexar "${f.name}".`); }
   }
@@ -12894,11 +13022,11 @@ async function handleAnexoFilesSelectedFormal(fileList){
   let currentTotal = sum(state.dadosFormal.anexos.map(a=>a.tamanho));
   let added = 0;
   for(const f of files){
-    if(f.size > MAX_DOC_FILE_BYTES){ toast(`"${f.name}" excede 3MB e não foi anexado.`); continue; }
-    if(currentTotal + f.size > MAX_DOC_TOTAL_BYTES){ toast('Limite de anexos atingido para esta cotação (~4,5MB no total).'); break; }
     try{
       const dataUri = await fileToDataUri(f);
-      state.dadosFormal.anexos.push({ id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() });
+      const novo = { id:uid(), nome:f.name, tipo:f.type||'arquivo', tamanho:f.size, dataUri, adicionadoEm:new Date().toISOString() };
+      try{ await enviarAnexo(novo); }catch(e){ console.error('envio do anexo', e); toast('Anexo guardado só neste computador por enquanto; será enviado ao salvar.'); }
+      state.dadosFormal.anexos.push(novo);
       currentTotal += f.size; added++;
     }catch(err){ console.error('Falha ao ler arquivo', f.name, err); toast(`Não foi possível anexar "${f.name}".`); }
   }
@@ -13355,7 +13483,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.51 · cadastros: atualizar tudo e inativar · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.54 · anexos e produtos sem limite, gravação segura · build 15/10/2026</span></div>
   `;
 }
 
