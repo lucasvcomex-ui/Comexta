@@ -7402,7 +7402,7 @@ function computeRateioFormal(d, c){
     const rateioAfrmmSiscomex = valorShare*c.afrmmSiscomexTotal;      // só Siscomex + AFRMM (base do ICMS)
 
     // --- Colunas de exibição da tabela "Rateio dos Custos por Produto" (Numerário/PDF) ---
-    // Rateio Frete exibido = Frete Marítimo + Taxas de Origem + Taxas de Destino (aba Frete) + Seguro
+    // Rateio Frete exibido = Frete Internacional + Taxas de Origem + Taxas de Destino (aba Frete) + Seguro
     // O CUSTO usa o frete REAL pago (aba Frete: marítimo + origem + destino, já com os seguros lançados lá), nunca o
     // frete/seguro "declarados" no Desembaraço — esses servem só de base de cálculo dos tributos (Valor Aduaneiro).
     const freteShare = c.sumPeso>0 ? pesoShare : valorShare;          // por peso; sem pesos, por valor
@@ -9382,7 +9382,7 @@ function renderDadosFormal(){
         <div class="field"><label>CBM</label><input type="number" step="any" class="input-blue" data-bind="cbm" value="${esc(d.cbm)}" placeholder="0.00"></div>
       </div>
       <hr class="hairline">
-      <div class="section-title" style="font-size:12px; margin-bottom:10px;">Frete Marítimo</div>
+      <div class="section-title" style="font-size:12px; margin-bottom:10px;">Frete Internacional</div>
       ${renderDespesaTable('freteLinhas', d.freteLinhas, d.freteCambio)}
       <hr class="hairline">
       <div class="section-title" style="font-size:12px; margin-bottom:10px;">Taxas de Origem</div>
@@ -12392,7 +12392,7 @@ function resumoDespesasFormal(d, c, r){
   const linhas = prods.length ? prods.map(p=>linhaProdutoResumo(p, p.cambio))
     : [{ label:'Invoice', ext:fmtUSD(c.sumTotalUSD), brl:fmtBRL(c.sumTotalBRL), taxa:'—' }];
   return [ ...linhas,
-    ...det('Frete Marítimo', c.freteLinhasCalc, d.freteCambio),
+    ...det('Frete Internacional', c.freteLinhasCalc, d.freteCambio),
     ...det('Taxas de Origem', c.taxasOrigemCalc, d.freteCambio),
     ...det('Taxas de Destino', c.taxasDestinoCalc, d.freteCambio),
     ...det('Armazenagem', c.armazenagemLinhasCalc, d.armazenagemCambio),
@@ -13814,7 +13814,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.58 · custos fixos da cotação, importação por Excel · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.59 · custos fixos da cotação, importação por Excel · build 15/10/2026</span></div>
   `;
 }
 
