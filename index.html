@@ -2097,7 +2097,7 @@ function dadosFormalNovo(){
   const d = dadosFormalPadrao(), fixos = custosFixosSalvos();
   CUSTO_FIXO_CATEGORIAS.forEach(cat=>{
     const linhas = fixos.filter(c=>c.categoria===cat.id).map(c=>({ id:uid(), descricao:c.descricao||'', tarifa:c.tarifa===undefined ? '' : String(c.tarifa), moeda:c.moeda||'R$', tipoCalculo:c.tipoCalculo||'', quantidade:'1' }));
-    if(linhas.length) d[cat.campo] = linhas;   // substitui as linhas-modelo vazias dessa seção
+    if(linhas.length) d[cat.campo] = linhas;   // substitui a linha em branco dessa seção
   });
   return d;
 }
@@ -7302,17 +7302,17 @@ function dadosFormalPadrao(){
     // FRETE
     freteCambio:'', freteOrigem:'', freteDestino:'', freteEtd:'', freteEta:'', freteTransitTime:'',
     freteNavio:'', freteViagem:'', pesoBrutoTotal:'', cbm:'',
-    freteLinhas:[novaDespesaLinha('Frete Marítimo','USD')],
-    taxasOrigem:[novaDespesaLinha('Taxa de Origem 1','R$')],
-    taxasDestino:[novaDespesaLinha('Taxa de Destino 1','R$')],
+    freteLinhas:[novaDespesaLinha('','USD')],
+    taxasOrigem:[novaDespesaLinha('','R$')],
+    taxasDestino:[novaDespesaLinha('','R$')],
 
     // ARMAZENAGEM
     armazenagemCambio:'', armazenagemTerminal:'',
-    armazenagemLinhas:[novaDespesaLinha('Armazenagem','R$')],
+    armazenagemLinhas:[novaDespesaLinha('','R$')],
 
     // OUTRAS DESPESAS
     outrasDespesasCambio:'',
-    outrasDespesasLinhas:[novaDespesaLinha('Comissão','USD'), novaDespesaLinha('Despachante','R$'), novaDespesaLinha('SISCOMEX','R$')],
+    outrasDespesasLinhas:[novaDespesaLinha('','R$')],
 
     // DESEMBARAÇO
     desembaracoCambio:'', desembaracoFreteExt:'', desembaracoSeguroExt:'', desembaracoAcrescimoExt:'',
@@ -13814,7 +13814,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.57 · custos fixos da cotação, importação por Excel · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.58 · custos fixos da cotação, importação por Excel · build 15/10/2026</span></div>
   `;
 }
 
