@@ -2003,11 +2003,11 @@ function campoPessoaHtml(tipo, valor){
 // --------- Tela (Configurações → Personalização) ---------
 function renderConfigPersonalizacao(){
   const sub = (!state.cfgPersTab || state.cfgPersTab==='cotacoes') ? 'relatorios' : state.cfgPersTab;
-  const abas = [['relatorios','Relatórios'], ['responsaveis','Responsáveis'], ['vendedores','Vendedor']];
+  const abas = [['relatorios','Relatórios'], ['custos','Cotação'], ['responsaveis','Responsáveis'], ['vendedores','Vendedor']];
   return `<div class="pers-tabs">
     ${abas.map(([id, rot])=>`<button class="pers-tab ${sub===id?'active':''}" data-action="cfg-pers-aba:${id}">${rot}</button>`).join('')}
   </div>
-  ${sub==='relatorios' ? renderPersCotacao() + renderPersRelatorios() : renderPersPessoas(sub)}`;
+  ${sub==='relatorios' ? renderPersCotacao() + renderPersRelatorios() : sub==='custos' ? renderPersCustos() : renderPersPessoas(sub)}`;
 }
 
 function renderPersCotacao(){
@@ -2084,6 +2084,70 @@ function renderPersPessoas(tipo){
   </div>`;
 }
 
+
+/* ---- Custos fixos da Cotação (Configurações → Personalização → Cotação) ----
+   Entram sozinhos em toda nova Cotação Formal e podem ser ajustados dentro dela. Ficam em personalizacao.custosFixos. */
+const CUSTO_FIXO_CATEGORIAS = [
+  { id:'frete', rot:'Frete', campo:'freteLinhas' }, { id:'origem', rot:'Taxa de Origem', campo:'taxasOrigem' }, { id:'destino', rot:'Taxas de Destino', campo:'taxasDestino' },
+  { id:'armazenagem', rot:'Armazenagem', campo:'armazenagemLinhas' }, { id:'outras', rot:'Outras Despesas', campo:'outrasDespesasLinhas' },
+];
+const CUSTO_FIXO_MOEDAS = ['R$', 'USD', 'EUR', 'RMB'], CUSTO_FIXO_CALCULOS = ['Container', 'Documento'];
+const custosFixosSalvos = () => (personalizacao().custosFixos || []).filter(c=>c && CUSTO_FIXO_CATEGORIAS.some(k=>k.id===c.categoria));
+function dadosFormalNovo(){
+  const d = dadosFormalPadrao(), fixos = custosFixosSalvos();
+  CUSTO_FIXO_CATEGORIAS.forEach(cat=>{
+    const linhas = fixos.filter(c=>c.categoria===cat.id).map(c=>({ id:uid(), descricao:c.descricao||'', tarifa:c.tarifa===undefined ? '' : String(c.tarifa), moeda:c.moeda||'R$', tipoCalculo:c.tipoCalculo||'', quantidade:'1' }));
+    if(linhas.length) d[cat.campo] = linhas;   // substitui as linhas-modelo vazias dessa seção
+  });
+  return d;
+}
+function renderPersCustos(){
+  if(!state.cfgCustos) state.cfgCustos = JSON.parse(JSON.stringify(custosFixosSalvos()));
+  const lista = state.cfgCustos;
+  const opt = (arr, sel)=>arr.map(x=>`<option value="${esc(x)}" ${sel===x?'selected':''}>${esc(x)}</option>`).join('');
+  return `<div class="card">
+    <div class="section-title" style="margin-bottom:6px;"><span class="num">01</span> Custos fixos da Cotação</div>
+    <p class="page-sub" style="margin:0 0 16px;">Os custos cadastrados aqui entram automaticamente em toda <b>nova Cotação Formal</b>, na seção escolhida (Frete, Taxa de Origem, Taxas de Destino, Armazenagem ou Outras Despesas). Dentro da cotação eles podem ser ajustados ou removidos. Cotações já criadas não mudam.</p>
+    ${lista.length ? `<div class="table-wrap"><table><thead><tr><th>Seção</th><th>Descrição da Despesa</th><th>Tarifa</th><th>Moeda</th><th>Tipo de Cálculo</th><th></th></tr></thead><tbody>
+      ${lista.map((c, i)=>`<tr>
+        <td><select data-custo="${i}:categoria" class="input-blue"><option value="">Selecione...</option>${CUSTO_FIXO_CATEGORIAS.map(k=>`<option value="${k.id}" ${c.categoria===k.id?'selected':''}>${k.rot}</option>`).join('')}</select></td>
+        <td><input data-custo="${i}:descricao" value="${esc(c.descricao||'')}" class="input-blue" placeholder="Descrição" autocomplete="off"></td>
+        <td><input type="number" step="any" min="0" data-custo="${i}:tarifa" value="${esc(c.tarifa===undefined ? '' : c.tarifa)}" class="input-blue num-mono" placeholder="0.00"></td>
+        <td><select data-custo="${i}:moeda" class="input-blue">${opt(CUSTO_FIXO_MOEDAS, c.moeda || 'R$')}</select></td>
+        <td><select data-custo="${i}:tipoCalculo" class="input-blue"><option value="">Selecione...</option>${opt(CUSTO_FIXO_CALCULOS, c.tipoCalculo)}</select></td>
+        <td><button class="row-remove" title="Remover" data-action="cfg-pers-custo-del:${i}">${ICONS.trash || '✕'}</button></td>
+      </tr>`).join('')}</tbody></table></div>`
+    : `<p class="page-sub" style="margin:0 0 6px;">Nenhum custo fixo cadastrado. Enquanto a lista estiver vazia, a nova cotação começa só com as linhas-modelo.</p>`}
+    <div class="btn-row" style="margin-top:16px;">
+      <button class="btn btn-ghost" data-action="cfg-pers-custo-add">${ICONS.plus || '+'} Adicionar custo fixo</button>
+      <button class="btn btn-primary" data-action="cfg-pers-custo-salvar">Salvar custos fixos</button>
+    </div>
+  </div>`;
+}
+function lerCustosDigitados(){
+  const lista = state.cfgCustos || [];
+  document.querySelectorAll('[data-custo]').forEach(el=>{
+    const [i, campo] = el.getAttribute('data-custo').split(':');
+    if(lista[i]) lista[i][campo] = (campo==='descricao') ? el.value.trim() : el.value;
+  });
+  return lista;
+}
+async function salvarCustosFixos(){
+  const lista = lerCustosDigitados().filter(c=>c.categoria || (c.descricao||'').trim() || String(c.tarifa||'').trim() || c.tipoCalculo);
+  for(let i=0; i<lista.length; i++){
+    const c = lista[i], n = i + 1;
+    if(!c.categoria) return toast(`Linha ${n}: escolha a seção (Frete, Taxa de Origem, Taxas de Destino, Armazenagem ou Outras Despesas).`);
+    if(!(c.descricao||'').trim()) return toast(`Linha ${n}: informe a descrição da despesa.`);
+    if(String(c.tarifa||'').trim()==='' || !isFinite(Number(c.tarifa)) || Number(c.tarifa) < 0) return toast(`Linha ${n}: informe a tarifa (número maior ou igual a zero).`);
+    if(!CUSTO_FIXO_MOEDAS.includes(c.moeda)) return toast(`Linha ${n}: escolha a moeda.`);
+    if(!CUSTO_FIXO_CALCULOS.includes(c.tipoCalculo)) return toast(`Linha ${n}: escolha o tipo de cálculo.`);
+  }
+  const limpa = lista.map(c=>({ id:c.id || uid(), categoria:c.categoria, descricao:c.descricao.trim(), tarifa:String(c.tarifa).trim(), moeda:c.moeda, tipoCalculo:c.tipoCalculo }));
+  if(await salvarPersonalizacao({ custosFixos: limpa }, 'Custos fixos salvos. As próximas cotações já começam com eles.')){
+    state.cfgCustos = JSON.parse(JSON.stringify(limpa)); renderApp();
+  }
+}
+
 // Copia o que foi digitado na lista para o rascunho (antes de redesenhar ou salvar).
 function lerPessoasDigitadas(tipo){
   const lista = (state.cfgPessoas && state.cfgPessoas[tipo]) || [];
@@ -2155,7 +2219,8 @@ function acaoPersonalizacao(cmd, a1, a2){
     case 'cfg-pers-ir':
       state.configTab = 'personalizacao'; state.cfgPersTab = a1; state.cfgPessoas = null; navigate('config'); return true;
     case 'cfg-pers-aba':
-      if(state.cfgPersTab && !['cotacoes','relatorios'].includes(state.cfgPersTab)) lerPessoasDigitadas(state.cfgPersTab);
+      if(state.cfgPersTab==='custos') lerCustosDigitados();
+      else if(state.cfgPersTab && !['cotacoes','relatorios'].includes(state.cfgPersTab)) lerPessoasDigitadas(state.cfgPersTab);
       state.cfgPersTab = a1; renderApp(); return true;
     case 'cfg-pers-salvar-estilo': {
       const e = state.cfgEstilo;
@@ -2175,6 +2240,9 @@ function acaoPersonalizacao(cmd, a1, a2){
     case 'cfg-pers-remover':
       lerPessoasDigitadas(a1).splice(Number(a2), 1); renderApp(); return true;
     case 'cfg-pers-salvar-pessoas': salvarPessoas(a1); return true;
+    case 'cfg-pers-custo-add': lerCustosDigitados(); (state.cfgCustos = state.cfgCustos || []).push({ id:uid(), categoria:'', descricao:'', tarifa:'', moeda:'R$', tipoCalculo:'' }); renderApp(); return true;
+    case 'cfg-pers-custo-del': lerCustosDigitados().splice(Number(a1), 1); renderApp(); return true;
+    case 'cfg-pers-custo-salvar': salvarCustosFixos(); return true;
   }
   return false;
 }
@@ -5415,7 +5483,7 @@ async function impAplicar(){
     });
     R.novas.forEach(n=>{ state.clientes.push(n.emp); });
     const ok = (R.novas.length || R.atualizacoes.length) ? await persistCadastro('cliente') : true;
-    if(!ok){ state.clientes = JSON.parse(antes); c.fase = 'falhou'; renderApp(); return; }
+    if(ok===false){ state.clientes = JSON.parse(antes); c.fase = 'falhou'; renderApp(); return; }
     c.fase = 'resultado'; toast('Importação concluída.', 'ok');
   }catch(e){ console.error(e); state.clientes = JSON.parse(antes); c.fase = 'falhou'; }
   renderApp();
@@ -7672,12 +7740,12 @@ function cotacaoTemAlteracao(sessao){
     return semIds(state.dados) !== semIds(salvo ? normalizeDados(JSON.parse(JSON.stringify(salvo.dados))) : dadosPadrao());
   }
   const salvo = state.currentCotacaoFormalId ? (state.cotacoesFormalIndex||[]).find(x=>x.id===state.currentCotacaoFormalId) : null;
-  return semIds(state.dadosFormal) !== semIds(salvo ? normalizeDadosFormal(JSON.parse(JSON.stringify(salvo.dados))) : dadosFormalPadrao());
+  return semIds(state.dadosFormal) !== semIds(salvo ? normalizeDadosFormal(JSON.parse(JSON.stringify(salvo.dados))) : dadosFormalNovo());
 }
 function descartarCotacaoEmEdicao(sessao){
   const perdeu = cotacaoTemAlteracao(sessao);
   if(sessao==='simples'){ state.dados = dadosPadrao(); state.currentCotacaoId = null; }
-  else{ state.dadosFormal = dadosFormalPadrao(); state.currentCotacaoFormalId = null; }
+  else{ state.dadosFormal = dadosFormalNovo(); state.currentCotacaoFormalId = null; }
   return perdeu;
 }
 const NOME_SESSAO_COTACAO = { simples:'Cotação Simplificada', formal:'Cotação Formal' };
@@ -7751,6 +7819,7 @@ async function loadInitialData(){
   if(recalcularResumosFormaisSalvos() && pode('cotacoes','editar')) persistCotacoesFormalIndex();
   if(draftS) state.simulacao = normalizeSimulacao(draftS);
   if(idxS) state.simulacoesIndex = idxS;
+  if(!state.currentCotacaoFormalId) state.dadosFormal = dadosFormalNovo();   // a primeira cotação do dia também já nasce com os custos fixos
 }
 async function persistCotacoesIndex(){ await storeSet('cotacoes:index', state.cotacoesIndex); }
 async function persistCotacoesFormalIndex(){ await storeSet('cotacoesFormal:index', state.cotacoesFormalIndex); }
@@ -7768,7 +7837,7 @@ async function unificarEmpresas(cli, forn){
 }
 async function persistCadastro(tipo){
   const map = {cliente:'clientes', produto:'produtos'};
-  await storeSet(map[tipo]+':list', state[map[tipo]]);
+  return await storeSet(map[tipo]+':list', state[map[tipo]]);
 }
 
 Object.defineProperty(state, 'fornecedores', { configurable:true, enumerable:true, set(){},
@@ -12941,7 +13010,7 @@ function baixarCotacaoFormalPdf(id){
   gerarDashboardPDFFormal(normalizeDadosFormal(JSON.parse(JSON.stringify(item.dados))), {id:item.id, data:item.criadoEm});
 }
 function novaCotacaoFormal(){
-  state.dadosFormal = dadosFormalPadrao();
+  state.dadosFormal = dadosFormalNovo();
   state.currentCotacaoFormalId = null;
   saveDraftFormal();
   navigate('dadosFormal');
@@ -12976,7 +13045,7 @@ function removeProduto(idx){
 }
 function limparDadosFormal(){
   if(!requestDelete('limpar-dados-formal', 'form')) return;
-  state.dadosFormal = dadosFormalPadrao();
+  state.dadosFormal = dadosFormalNovo();
   state.currentCotacaoFormalId = null;
   saveDraftFormal();
   toast('Todos os dados foram limpos.', 'ok');
@@ -13745,7 +13814,7 @@ function renderHome(){
     </div>
   </div>
 
-  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.55 · importação de empresas por Excel, anexos sem limite · build 15/10/2026</span></div>
+  <div class="footer-note"><span>Comexta · valores de referência, confira sempre a legislação aduaneira vigente.</span><span>v2.57 · custos fixos da cotação, importação por Excel · build 15/10/2026</span></div>
   `;
 }
 
